@@ -21,7 +21,7 @@ Run (inside a ROCm container with torch):
 python -m tirx_kernels.rocm.bf16_gemm --shapes 8192,8192,8192 --variants w4e_prio_bf16_agpr_bdma_lepi --repeat 3
 python -m tirx_kernels.rocm.mxfp4_gemm --shapes 8192,8192,8192 --variants w4sa_noprio --repeat 3
 python -m tirx_kernels.rocm.dispatch --tune --out artifacts/rocm_dispatch.json
-pytest -p no:xdist tests/rocm
+pytest -o addopts="" tests/rocm
 ```
 
 Each run prints time, TFLOPS, the error against torch, and writes the kernel's ISA to `--out`.

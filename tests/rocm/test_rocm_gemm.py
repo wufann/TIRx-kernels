@@ -4,7 +4,7 @@
 """Correctness of the gfx950 GEMMs in ``tirx_kernels.rocm`` at small shapes.
 
 Skipped unless torch sees a gfx950 GPU. Run on the device with
-``pytest -p no:xdist tests/rocm``.
+``pytest -o addopts="" tests/rocm``.
 """
 
 from __future__ import annotations
