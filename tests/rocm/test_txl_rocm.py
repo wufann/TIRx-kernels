@@ -271,3 +271,33 @@ def test_fp8_widen(dtype):
     _fp8_widen_kernel(dtype).compile()(x, y)
     torch.cuda.synchronize()
     torch.testing.assert_close(y, x.float(), rtol=0, atol=0, equal_nan=True)
+
+
+def _fp8_reinterpret_kernel():
+    """fp8 bytes loaded as int32 words, reinterpreted as fp8 vectors, then cast."""
+
+    @txl.kernel()
+    def widen(x: txl.Tensor((128,), "int32"), y: txl.Tensor((512,), "float32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=64))
+        lane = txl.lane_id()
+        w = txl.alloc_local((2,), "int32")
+        v = txl.alloc_local((8,), "float32")
+        txl.tensor_store(w, [txl.Ramp(0, 1, 2)], txl.amdgcn.load(x.ptr_to([lane * 2]), "int32x2"))
+        codes = txl.reinterpret(w[txl.Ramp(0, 1, 2)], ty="float8_e4m3fnx8")
+        txl.tensor_store(v, [txl.Ramp(0, 1, 8)], txl.cast(codes, "float32x8"))
+        txl.amdgcn.store(y.ptr_to([lane * 8]), v[txl.Ramp(0, 1, 4)])
+        txl.amdgcn.store(y.ptr_to([lane * 8 + 4]), v[txl.Ramp(4, 1, 4)])
+
+    return widen
+
+
+@requires_gfx950
+def test_fp8_reinterpret_then_cast():
+    codes = torch.arange(512, dtype=torch.int32, device="cuda").to(torch.uint8)
+    y = torch.empty(512, device="cuda")
+    kernel = _fp8_reinterpret_kernel()
+    assert kernel.source().count("v_cvt_pk_f32_fp8") == 4
+    kernel.compile()(codes.view(torch.int32), y)
+    torch.cuda.synchronize()
+    ref = codes.view(torch.float8_e4m3fn).float()
+    torch.testing.assert_close(y, ref, rtol=0, atol=0, equal_nan=True)
