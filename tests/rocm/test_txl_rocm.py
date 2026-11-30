@@ -118,3 +118,78 @@ def test_txl_mxfp4_gemm():
     torch.cuda.synchronize()
     ref = (da.cuda() @ db.cuda().T).float()
     assert ((c.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
+
+
+KT_RING = 6
+
+
+def _region_ring_kernel():
+    """Two waves stream KT_RING stages through a 2-slot ring whose slots have two regions,
+    refilled at two barriers per stage. Each wave DMAs half of every region and reads the half
+    the other wave loaded, so a missing wait or barrier shows up as a wrong sum."""
+
+    @txl.kernel()
+    def ring_sum(X: txl.Tensor((KT_RING * 256,), "int32"), out: txl.Tensor((128,), "int32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=128))
+        w, lane = txl.wave_id(), txl.lane_id()
+        slots = [
+            {r: txl.alloc_tensor((128,), "int32", scope="shared") for r in "ab"} for _ in range(2)
+        ]
+        ring = txl.rocm.LdsRing(slots, regions=("a", "b"))
+        acc = txl.alloc_local((1,), "int32")
+        v = txl.alloc_local((1,), "int32")
+        txl.tensor_store(acc, [0], txl.int32(0))
+
+        def fill(stage, region):
+            base = stage * 256 + (0 if region == "a" else 128) + w * 64
+            txl.amdgcn.buffer_load_lds(
+                X.ptr_to([0]),
+                KT_RING * 256 * 4,
+                ring.slot(stage, region).ptr_to([w * 64]),
+                lane * 4,
+                base * 4,
+                4,
+            )
+            ring.issued(stage, 1, region)
+
+        def consume(buf):
+            txl.tensor_store(v, [0], txl.amdgcn.load(buf.ptr_to([(1 - w) * 64 + lane]), "int32"))
+            txl.tensor_store(acc, [0], acc[0] + v[0])
+
+        for st in range(2):
+            fill(st, "a")
+            fill(st, "b")
+        ring.sync((0, "a"))
+        consume(ring.read(0, "a"))
+        for k in range(KT_RING):
+            ring.sync((k, "b"))  # (k, "a") was read before this barrier
+            if k + 2 < KT_RING:
+                fill(k + 2, "a")
+            consume(ring.read(k, "b"))
+            if k + 1 < KT_RING:
+                ring.sync((k + 1, "a"))  # (k, "b") was read before this barrier
+                if k + 2 < KT_RING:
+                    fill(k + 2, "b")
+                consume(ring.read(k + 1, "a"))
+        txl.amdgcn.store(out.ptr_to([w * 64 + lane]), acc[0])
+
+    return ring_sum
+
+
+def test_region_ring_waits_are_partial():
+    """Each barrier waits only for the region it needs (compiles without a GPU)."""
+    asm = _region_ring_kernel().source()
+    assert asm.count("s_barrier") == 2 * KT_RING
+    # steady state: two later loads may stay in flight behind the awaited region
+    assert asm.count("s_waitcnt vmcnt(2)") >= 2 * (KT_RING - 2), asm
+
+
+@requires_gfx950
+def test_region_ring_sum():
+    x = torch.randint(-1000, 1000, (KT_RING * 256,), dtype=torch.int32, device="cuda")
+    out = torch.zeros(128, dtype=torch.int32, device="cuda")
+    _region_ring_kernel().compile()(x, out)
+    torch.cuda.synchronize()
+    xs = x.view(KT_RING, 2, 2, 64).cpu()  # stage, region, wave half, lane
+    expect = (xs.sum(dim=(0, 1))).flip(0).reshape(128)  # wave w reads half 1 - w
+    assert torch.equal(out.cpu(), expect)

@@ -288,9 +288,12 @@ asm = rotate.source()  # gfx950 assembly
   ``txl.smem_pool()`` (the CUDA descriptor pool) and ``txl.specialize()`` (warp roles with
   ``setmaxnreg``) are not available on ROCm.
 - ``txl.rocm.LdsRing`` drives a multi-stage LDS ring at trace time: ``issued(stage, loads)``
-  records the stage's DMAs, ``acquire(stage)`` emits the loosest ``s_waitcnt vmcnt`` that covers
-  it plus ``s_barrier`` and returns its buffers, and refilling a slot that a wave may still read
-  is rejected. ``txl.rocm.interleave(n_mfma, fillers, lead=...)`` emits the "N MFMAs, one
+  records the stage's DMAs (``other_loads(n)`` other vector loads), ``acquire(stage)`` emits the
+  loosest ``s_waitcnt vmcnt`` that covers it plus ``s_barrier`` and returns its buffers. A slot
+  can be split into ``regions`` that are filled and released separately (``issued(stage, n,
+  region)``, ``sync((stage, region), ...)``, ``read(stage, region)``). The ring rejects, at trace
+  time, reading a region before a sync covered its loads and refilling a region read since the
+  last barrier. ``txl.rocm.interleave(n_mfma, fillers, lead=...)`` emits the "N MFMAs, one
   filler" ``sched_group_barrier`` pattern.
 
 The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
