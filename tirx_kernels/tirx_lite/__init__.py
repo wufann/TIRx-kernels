@@ -287,7 +287,7 @@ cuda = _CUDAProxy(_T.cuda)
 class _AmdgcnProxy(_InstructionProxy):
     """txl.amdgcn: instructions through the policy proxy; encoding helpers and tables as-is."""
 
-    _PLAIN = frozenset({"SG", "DPP", "MFMA", "waitcnt_imm", "swizzle_bitmask"})
+    _PLAIN = frozenset({"SG", "DPP", "CPOL", "MFMA", "waitcnt_imm", "swizzle_bitmask"})
 
     def __getattr__(self, name):
         if name in self._PLAIN:

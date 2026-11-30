@@ -301,3 +301,61 @@ def test_fp8_reinterpret_then_cast():
     torch.cuda.synchronize()
     ref = codes.view(torch.float8_e4m3fn).float()
     torch.testing.assert_close(y, ref, rtol=0, atol=0, equal_nan=True)
+
+
+def _ticket_kernel():
+    """txl.amdgcn atomics, scoped store and the 8-bit transposing read through the proxy."""
+
+    @txl.kernel()
+    def k(
+        counter: txl.Tensor((1,), "int32"),
+        olds: txl.Tensor((256,), "int32"),
+        src: txl.Tensor((128,), "int32"),
+        dst: txl.Tensor((128,), "int32"),
+    ):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=4, block=64))
+        lane = txl.lane_id()
+        b = txl.cta_id()
+        old = txl.alloc_local((1,), "int32")
+        txl.tensor_store(
+            old,
+            [0],
+            txl.amdgcn.atomic("add", counter.ptr_to([0]), 1, scope="agent", order="acq_rel"),
+        )
+        txl.amdgcn.store(olds.ptr_to([b * 64 + lane]), old[0], scope="agent")
+        S = txl.alloc_tensor((128,), "int32", scope="shared")
+        w = txl.alloc_local((2,), "int32")
+        txl.tensor_store(w, [txl.Ramp(0, 1, 2)], txl.amdgcn.load(src.ptr_to([lane * 2]), "int32x2"))
+        txl.amdgcn.store(S.ptr_to([lane * 2]), w[txl.Ramp(0, 1, 2)])
+        txl.amdgcn.s_waitcnt(lgkmcnt=0)
+        txl.amdgcn.s_barrier()
+        txl.tensor_store(w, [txl.Ramp(0, 1, 2)], txl.amdgcn.ds_read_tr8_b64(S.ptr_to([lane * 2])))
+        with txl.if_(b == 0), txl.then_():
+            txl.amdgcn.store(dst.ptr_to([lane * 2]), w[txl.Ramp(0, 1, 2)], scope=None, nt=True)
+
+    return k
+
+
+def test_amdgcn_memory_ops_trace():
+    asm = _ticket_kernel().source()
+    for ins in ("global_atomic_add", "buffer_wbl2 sc1", "buffer_inv sc1", "ds_read_b64_tr_b8"):
+        assert ins in asm, ins
+    assert txl.amdgcn.CPOL.SYSTEM == 17
+
+
+@requires_gfx950
+def test_amdgcn_memory_ops():
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    olds = torch.zeros(256, dtype=torch.int32, device="cuda")
+    rows = torch.randint(0, 256, (64, 8), dtype=torch.int32).to(torch.uint8)
+    dst = torch.zeros(128, dtype=torch.int32, device="cuda")
+    _ticket_kernel().compile()(counter, olds, rows.cuda().view(torch.int32).reshape(-1), dst)
+    torch.cuda.synchronize()
+    assert sorted(olds.tolist()) == list(range(256))
+    got = dst.cpu().view(torch.uint8).reshape(64, 8)
+    expected = torch.empty_like(got)
+    for lane in range(64):
+        base = lane // 16 * 16
+        for e in range(8):
+            expected[lane, e] = rows[base + 2 * e + (lane % 16) // 8, lane % 8]
+    assert torch.equal(got, expected)
