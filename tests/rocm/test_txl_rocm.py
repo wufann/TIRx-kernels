@@ -236,3 +236,38 @@ def test_row_softmax():
     torch.cuda.synchronize()
     ref = torch.softmax(x.view(4, 16) * torch.log(torch.tensor(2.0)), dim=1).view(64)
     torch.testing.assert_close(y, ref, rtol=1e-5, atol=1e-6)
+
+
+def _fp8_widen_kernel(dtype):
+    """8 fp8 codes per lane: one 8-byte load, a vector cast to f32, two 16-byte stores."""
+
+    @txl.kernel()
+    def widen(x: txl.Tensor((512,), dtype), y: txl.Tensor((512,), "float32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=64))
+        lane = txl.lane_id()
+        v = txl.alloc_local((8,), "float32")
+        codes = txl.amdgcn.load(x.ptr_to([lane * 8]), f"{dtype}x8")
+        txl.tensor_store(v, [txl.Ramp(0, 1, 8)], txl.cast(codes, "float32x8"))
+        txl.amdgcn.store(y.ptr_to([lane * 8]), v[txl.Ramp(0, 1, 4)])
+        txl.amdgcn.store(y.ptr_to([lane * 8 + 4]), v[txl.Ramp(4, 1, 4)])
+
+    return widen
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_fp8_widen_uses_hardware_conversion(dtype):
+    asm = _fp8_widen_kernel(dtype).source()
+    suffix = "fp8" if dtype == "float8_e4m3fn" else "bf8"
+    assert asm.count(f"v_cvt_pk_f32_{suffix}") == 4
+
+
+@requires_gfx950
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_fp8_widen(dtype):
+    """All 256 codes twice: zero, subnormals and NaN included."""
+    codes = torch.arange(512, dtype=torch.int32, device="cuda").to(torch.uint8)
+    x = codes.view(getattr(torch, dtype))
+    y = torch.empty(512, device="cuda")
+    _fp8_widen_kernel(dtype).compile()(x, y)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(y, x.float(), rtol=0, atol=0, equal_nan=True)
