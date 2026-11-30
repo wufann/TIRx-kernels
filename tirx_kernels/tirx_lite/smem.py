@@ -590,6 +590,12 @@ def smem_pool(base=None):
     the caller.
     """
     session = _entry.current()
+    if session.platform == "rocm":
+        raise RuntimeError(
+            "txl.smem_pool() is the CUDA shared-memory pool; on ROCm allocate each LDS buffer "
+            'with txl.alloc_tensor(shape, dtype, scope="shared") (one allocation per pipeline '
+            "stage, see txl.rocm.LdsRing)"
+        )
     if session.pool is not None:
         raise RuntimeError("txl.smem_pool() was already called for this kernel")
     session.pool = SmemPool(session, base)

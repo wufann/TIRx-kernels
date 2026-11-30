@@ -237,3 +237,61 @@ The test, benchmark, and remote benchmark CLIs accept, for example,
 `--backend-config '{"cuda":{"compiler":"nvcc","nvcc":["--ftz=false"]}}'`.
 Remote requests serialize the same nested mapping; their architecture must agree
 with the assigned server. Configuration boundaries copy mutable input lists.
+
+## ROCm (gfx950)
+
+A kernel targets AMD Instinct MI350X / MI355X (CDNA4) by declaring a ROCm launch:
+
+```python
+import tirx_kernels.tirx_lite as txl
+
+
+@txl.kernel()
+def rotate(src: txl.Tensor((1024,), "int32"), dst: txl.Tensor((1024,), "int32")):
+    txl.device_entry(
+        launch=txl.rocm.LaunchConfig(grid=1, block=256),  # 1-D block of whole 64-lane waves
+        kernel_attrs=txl.rocm.KernelAttributes(),
+    )
+    tid, w, lane = txl.thread_id(), txl.wave_id(), txl.lane_id()
+    lds = txl.alloc_tensor((1024,), "int32", scope="shared")
+    v = txl.alloc_local((4,), "int32")
+    txl.tensor_store(v, [txl.Ramp(0, 1, 4)], txl.amdgcn.load(src.ptr_to([tid * 4]), "int32x4"))
+    txl.amdgcn.store(lds.ptr_to([((w + 1) % 4) * 256 + lane * 4]), v[txl.Ramp(0, 1, 4)])
+    txl.amdgcn.s_waitcnt(lgkmcnt=0)
+    txl.amdgcn.s_barrier()
+    txl.tensor_store(v, [txl.Ramp(0, 1, 4)], txl.amdgcn.load(lds.ptr_to([tid * 4]), "int32x4"))
+    txl.amdgcn.store(dst.ptr_to([tid * 4]), v[txl.Ramp(0, 1, 4)])
+
+
+f = rotate.compile()  # target defaults to {"kind": "rocm", "mcpu": "gfx950", ...}
+asm = rotate.source()  # gfx950 assembly
+```
+
+- The entry opens ordinary ``blockIdx.*`` / ``threadIdx.x`` regions. ``txl.cta_id()``,
+  ``txl.thread_id()``, ``txl.wave_id()`` (64-lane wave, made wave-uniform with
+  ``v_readfirstlane``) and ``txl.lane_id()`` (0..63) are the coordinates. ``txl.warp_id()``
+  is the 32-lane CUDA warp and raises on a ROCm entry.
+- Instructions are spelled through ``txl.amdgcn`` (``tvm_tirx.backend.rocm.amdgcn``): MFMA
+  and scaled MFMA, ``load`` / ``store`` (``ds_read_b*`` / ``ds_write_b*`` for LDS,
+  ``global_load`` / ``global_store`` for global memory, picked from the pointer), ``buffer_load``
+  / ``buffer_store``, ``global_load_lds`` / ``buffer_load_lds`` (DMA into LDS), ``s_waitcnt``,
+  ``s_barrier``, ``s_setprio``, ``sched_group_barrier``, ``readfirstlane``, ``asm``. The low-level
+  IR contract applies unchanged: global and LDS memory is only touched by these
+  instructions; register tensors are indexed directly. Bind value-returning instructions to
+  a register tensor with ``txl.tensor_store`` so each runs once.
+- ``txl.rocm.KernelAttributes`` holds code-generation settings: ``agpr_accumulators=True``
+  keeps MFMA accumulators in AGPRs (function attribute plus the backend option that the
+  default ``Kernel.compile()`` target carries), ``waves_per_eu``, raw ``llvm_fn_attrs`` and
+  ``llvm_options``.
+- LDS: allocate each buffer with ``txl.alloc_tensor(shape, dtype, scope="shared")`` -- one
+  allocation per pipeline stage, so LLVM can tell a DMA into one stage from a read of another.
+  ``txl.smem_pool()`` (the CUDA descriptor pool) and ``txl.specialize()`` (warp roles with
+  ``setmaxnreg``) are not available on ROCm.
+- ``txl.rocm.LdsRing`` drives a multi-stage LDS ring at trace time: ``issued(stage, loads)``
+  records the stage's DMAs, ``acquire(stage)`` emits the loosest ``s_waitcnt vmcnt`` that covers
+  it plus ``s_barrier`` and returns its buffers, and refilling a slot that a wave may still read
+  is rejected. ``txl.rocm.interleave(n_mfma, fillers, lead=...)`` emits the "N MFMAs, one
+  filler" ``sched_group_barrier`` pattern.
+
+The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
+``txl_mxfp4_gemm.py``.

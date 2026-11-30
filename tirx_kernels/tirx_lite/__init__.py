@@ -54,7 +54,8 @@ from tvm_tirx.script.ir_builder import IRBuilder
 from tvm_tirx.tirx.script import ir_builder as _I
 
 from . import idioms
-from .entry import Kernel, cta_id, device_entry, kernel, lane_id, thread_id, warp_id
+from .entry import Kernel, cta_id, device_entry, kernel, lane_id, thread_id, warp_id, wave_id
+from .entry import current as _current_session
 from .smem import (
     KDesc,
     KStep,
@@ -280,6 +281,30 @@ class _CUDAProxy(_InstructionProxy):
 
 cuda = _CUDAProxy(_T.cuda)
 
+# The AMDGCN (CDNA3/CDNA4) instruction dialect: one call is one instruction, lowered
+# through the LLVM AMDGPU backend (tvm_tirx.backend.rocm.amdgcn).
+amdgcn = _InstructionProxy(_T.amdgcn)
+
+
+class _RocmNamespace:
+    """ROCm entry settings and the CDNA language helpers (``tvm_tirx.backend.rocm.lang``)."""
+
+    def __getattr__(self, name):
+        from tvm_tirx.backend.rocm import lang, launch
+
+        for module in (launch, lang):
+            if name in getattr(module, "__all__", ()):
+                return getattr(module, name)
+        raise AttributeError(f"txl.rocm has no attribute {name!r}")
+
+    def __dir__(self):
+        from tvm_tirx.backend.rocm import lang, launch
+
+        return sorted({*launch.__all__, *lang.__all__})
+
+
+rocm = _RocmNamespace()
+
 # ---------------------------------------------------------------------------
 # tensors: ordinary tensors without a tile layout
 # ---------------------------------------------------------------------------
@@ -383,6 +408,13 @@ def uniform(x, *, width=32, lane=0):
     CTA hangs.
     """
     out = alloc_local([1], str(x.ty.dtype))
+    session = _current_session(required=False)
+    if session is not None and session.platform == "rocm":
+        # CDNA: v_readfirstlane_b32 broadcasts the first active lane into an SGPR.
+        if lane != 0:
+            raise ValueError("txl.uniform on ROCm broadcasts lane 0 only (v_readfirstlane)")
+        _I.tensor_store(out, [0], _T.amdgcn.readfirstlane(x))
+        return out[0]
     _I.tensor_store(out, [0], _T.gpu_warp_shuffle(_T.uint32(0xFFFFFFFF), x, lane, width, 32))
     return out[0]
 
@@ -503,6 +535,7 @@ __all__ = [
     "TMABar",
     "alloc_local",
     "alloc_tensor",
+    "amdgcn",
     "cta_id",
     "cuda",
     "decl_tensor",
@@ -512,6 +545,7 @@ __all__ = [
     "lane_id",
     "ptx",
     "query_cancel_first_ctaid_x",
+    "rocm",
     "smem_desc_add_16B_offset",
     "smem_pool",
     "specialize",
@@ -521,4 +555,5 @@ __all__ = [
     "uniform",
     "warp_id",
     "warp_id_in_role",
+    "wave_id",
 ]

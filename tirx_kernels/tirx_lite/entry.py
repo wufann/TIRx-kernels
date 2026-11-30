@@ -84,6 +84,9 @@ class Session:
     ``specialize`` object the body is allowed to create.
     """
 
+    platform = "cuda"
+    wave_size = 32
+
     def __init__(self, name, warps, min_blocks_per_sm):
         self.name = name
         self.warps = warps
@@ -128,6 +131,34 @@ class Session:
         return self.warp_scope_id
 
 
+class RocmSession(Session):
+    """Trace-time state of a ROCm (CDNA, wave64) entry.
+
+    ``warps`` counts 64-lane waves. There is no register-redistribution model
+    (CDNA has no ``setmaxnreg``), no shared-memory pool and no role partition yet.
+    """
+
+    platform = "rocm"
+    wave_size = 64
+
+    def __init__(self, name, waves, kernel_attrs):
+        super().__init__(name, waves, None)
+        self.entry_regs = None
+        self.nthreads = waves * 64
+        self.kernel_attrs = kernel_attrs
+        self.frames = []
+
+    def warp_id(self):
+        raise RuntimeError(
+            "txl.warp_id() is the 32-lane CUDA warp; on ROCm use txl.wave_id() "
+            "(64-lane wave, wave-uniform)"
+        )
+
+    def wave_id(self):
+        """The workgroup-local wave index, made wave-uniform with ``v_readfirstlane``."""
+        return self.warp_scope_id
+
+
 class Kernel:
     """The traced kernel: a ``Function`` plus the launch metadata."""
 
@@ -142,18 +173,44 @@ class Kernel:
     def mod(self):
         return tvm_tirx.IRModule({"main": self.func})
 
+    @property
+    def platform(self):
+        return self.session.platform
+
+    def default_target(self):
+        """``"cuda"``, or gfx950 with the entry's ``llvm-options`` for a ROCm entry."""
+        if self.platform != "rocm":
+            return "cuda"
+        target = {"kind": "rocm", "mcpu": "gfx950"}
+        options = self.session.kernel_attrs.target_llvm_options()
+        if options:
+            target["llvm-options"] = options
+        return target
+
     def compile(self, target=None):
-        """Compile with Target defaults overridden by the device entry settings."""
+        """Compile with Target defaults overridden by the device entry settings.
+
+        For a ROCm entry a dict ``target`` (e.g. another ``mcpu``) gets the entry's
+        ``llvm-options`` appended.
+        """
         if target is None:
-            target = "cuda"
+            target = self.default_target()
+        elif self.platform == "rocm" and isinstance(target, dict):
+            options = list(target.get("llvm-options", []))
+            options += [
+                o for o in self.session.kernel_attrs.target_llvm_options() if o not in options
+            ]
+            target = {**target, **({"llvm-options": options} if options else {})}
         return tvm_tirx.tirx.compile(self.mod, target=target, pipeline="tirx")
 
     def source(self, target=None):
-        """Return the CUDA source generated for the supplied compile settings."""
-        return self.compile(target).mod.imports[0].inspect_source("cuda")
+        """Return the generated device source: CUDA C++, or gfx950 assembly on ROCm."""
+        kind = "asm" if self.platform == "rocm" else "cuda"
+        return self.compile(target).mod.imports[0].inspect_source(kind)
 
     def __repr__(self):
-        return f"<txl.kernel {self.name} warps={self.warps}>"
+        unit = "waves" if self.platform == "rocm" else "warps"
+        return f"<txl.kernel {self.name} {unit}={self.warps}>"
 
 
 def _declare_param(name, annotation):
@@ -180,9 +237,16 @@ class _DeviceEntry:
     def __init__(self, context, launch, kernel_attrs, backend_config):
         from tvm_tirx.backend.cuda.launch import KernelAttributes, LaunchConfig
         from tvm_tirx.backend.cuda.launch._impl import _integer
+        from tvm_tirx.backend.rocm import launch as rocm_launch
 
+        if isinstance(launch, rocm_launch.LaunchConfig):
+            self._init_rocm(context, launch, kernel_attrs, backend_config)
+            return
         if not isinstance(launch, LaunchConfig):
-            raise TypeError("device_entry launch must be a CUDA LaunchConfig")
+            raise TypeError(
+                "device_entry launch must be a CUDA LaunchConfig (txl.cuda.LaunchConfig) "
+                "or a ROCm LaunchConfig (txl.rocm.LaunchConfig)"
+            )
         if kernel_attrs is not None and not isinstance(kernel_attrs, KernelAttributes):
             raise TypeError("kernel_attrs must be a CUDA KernelAttributes")
         if context.entry is not None:
@@ -224,6 +288,63 @@ class _DeviceEntry:
         self.session.lane_id = index("lane_id", I.cuda.lane_id())
         self.session.thread_id = index("thread_id", I.cuda.linear_thread_id())
 
+    def _init_rocm(self, context, launch, kernel_attrs, backend_config):
+        """Open the ROCm entry: ordinary launch_thread regions, wave64 coordinates.
+
+        The AMDGPU path has no native launch lowering; blockIdx.* and threadIdx.x
+        regions carry the launch, and KernelAttributes become function attributes
+        (``rocm.llvm_fn_attrs``) plus target ``llvm-options`` (``Kernel.compile``).
+        """
+        from tvm_tirx.backend.rocm import launch as rocm_launch
+        from tvm_tirx.backend.rocm.script import AmdgcnNamespace
+
+        if kernel_attrs is None:
+            kernel_attrs = rocm_launch.KernelAttributes()
+        if not isinstance(kernel_attrs, rocm_launch.KernelAttributes):
+            raise TypeError("a ROCm entry takes kernel_attrs=txl.rocm.KernelAttributes(...)")
+        if backend_config is not None:
+            raise ValueError("backend_config is a CUDA setting; ROCm entries take kernel_attrs")
+        if context.entry is not None:
+            raise RuntimeError("a txl.kernel must declare exactly one device_entry")
+        if not context.builder.frames[-1].same_as(context.function_frame):
+            raise RuntimeError(
+                "device_entry must be at function scope, outside TIR branches and loops"
+            )
+        session = RocmSession(context.name, launch.waves, kernel_attrs)
+        session.params = context.params
+        session.launch = launch
+        self.session = session
+        self.frame = None
+        self.closed = False
+        self.managed = False
+        attrs = {"tirx.noalias": bool(kernel_attrs.noalias)}
+        fn_attrs = kernel_attrs.function_attrs()
+        if fn_attrs:
+            attrs["rocm.llvm_fn_attrs"] = fn_attrs
+        I.func_attr(attrs)
+        context.entry = self
+        _TLS.session = session
+
+        def open_region(tag, extent):
+            frame = I.launch_thread(tag, extent)
+            var = frame.__enter__()
+            session.frames.append(frame)
+            return var
+
+        cta_ids = [
+            open_region("blockIdx." + axis, extent) for axis, extent in zip("xyz", launch.grid)
+        ]
+        if len(cta_ids) == 1:
+            session.cta_id = cta_ids[0]
+        else:
+            from tvm_ffi import convert
+
+            session.cta_id = convert(cta_ids)
+        tid = open_region("threadIdx.x", launch.block)
+        session.thread_id = tid
+        session.warp_scope_id = I.bind_(AmdgcnNamespace.readfirstlane(tid // 64), name="wave_id")
+        session.lane_id = I.bind_(tid % 64, name="lane_id")
+
     def __enter__(self):
         if self.closed or self.managed:
             raise RuntimeError("device_entry cannot be entered more than once")
@@ -234,6 +355,10 @@ class _DeviceEntry:
         if self.closed:
             return
         try:
+            if self.session.platform == "rocm":
+                for frame in reversed(self.session.frames):
+                    frame.__exit__(exc_type, exc_value, traceback)
+                return
             if exc_type is None:
                 if self.session.specialize is not None:
                     self.session.specialize.finalize()
@@ -246,7 +371,10 @@ class _DeviceEntry:
 
 
 def device_entry(*, launch, kernel_attrs=None, backend_config=None):
-    """Start the kernel's device region with explicit CUDA launch configuration.
+    """Start the kernel's device region with an explicit launch configuration.
+
+    ``launch`` is a CUDA ``txl.cuda.LaunchConfig`` or a ROCm ``txl.rocm.LaunchConfig``
+    (gfx950: 1-D block of whole 64-lane waves, ``kernel_attrs=txl.rocm.KernelAttributes``).
 
     A flat call covers the remainder of the traced function. A ``with`` block
     closes the region explicitly and permits subsequent host statements. Host
@@ -347,8 +475,16 @@ def thread_id():
 
 
 def warp_id():
-    """Warp-uniform CTA-local id owned by the current kernel entry."""
+    """Warp-uniform CTA-local id owned by the current kernel entry (CUDA, 32 lanes)."""
     return current().warp_id()
+
+
+def wave_id():
+    """Wave-uniform workgroup-local wave id of a ROCm entry (64 lanes)."""
+    session = current()
+    if session.platform != "rocm":
+        raise RuntimeError("txl.wave_id() is the ROCm 64-lane wave; on CUDA use txl.warp_id()")
+    return session.wave_id()
 
 
 def lane_id():

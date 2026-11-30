@@ -555,6 +555,11 @@ def specialize(chain_dispatch: bool = True):
         delta, so the trade is re-measured per kernel rather than inherited
         from this docstring.
     """
+    if _entry.current().platform == "rocm":
+        raise RuntimeError(
+            "txl.specialize() (warp roles with setmaxnreg) is not available on ROCm yet; "
+            "branch on txl.wave_id() directly"
+        )
     session = _entry.current()
     if session.specialize is not None:
         raise RuntimeError("txl.specialize() was already called for this kernel")

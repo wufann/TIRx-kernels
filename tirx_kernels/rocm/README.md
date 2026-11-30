@@ -3,6 +3,8 @@
 GEMMs for gfx950 (MI350X / MI355X, CDNA4) written in TIRx with the `T.amdgcn` dialect
 (`tvm_tirx.backend.rocm.amdgcn`): MFMA / scaled MFMA, global/buffer -> LDS DMA,
 `s_waitcnt`, `s_setprio`, `sched_group_barrier`, and inline asm where LLVM's choice is worse.
+They exist as TVMScript (`bf16_gemm.py`, `mxfp4_gemm.py`, with their variant sets) and as
+TIRx-lite (`txl_*.py`; see the ROCm section of `tirx_kernels/tirx_lite/README.md`).
 
 They need the `rocm-gfx950` branch of tvm-tirx (https://github.com/wufann/tvm-tirx), which adds
 the dialect, the ROCm target fixes, `rocm.llvm_fn_attrs` and the target's `llvm-options`.
@@ -12,6 +14,8 @@ They are standalone scripts, not entries of the CUDA kernel registry.
 | --- | --- | --- | --- |
 | `bf16_gemm.py` | BF16 TN GEMM, bf16 or fp32 out | `w4e_prio_bf16_agpr_bdma_lepi` | 86-95% of hipBLASLt |
 | `mxfp4_gemm.py` | OCP MXFP4 (e2m1 + E8M0 per 32) TN GEMM, bf16 out | `w4sa_noprio` | 78-80% of aiter `gemm_a4w4` |
+| `txl_bf16_gemm.py` | the BF16 GEMM in TIRx-lite (`txl.rocm` entry, `LdsRing`, explicit `txl.amdgcn` memory instructions); bit-identical to `bf16_gemm.py`'s recommended variant, same speed | | |
+| `txl_mxfp4_gemm.py` | the MXFP4 GEMM in TIRx-lite; bit-identical to `w4sa_noprio`, same speed | | |
 | `dispatch.py` | shape -> BF16 variant: measured table (`--tune`) + fallback `heuristic` | | |
 | `common.py` | timing, loop ISA summary, schedule helpers | | |
 
