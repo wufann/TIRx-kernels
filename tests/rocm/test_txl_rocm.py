@@ -193,3 +193,46 @@ def test_region_ring_sum():
     xs = x.view(KT_RING, 2, 2, 64).cpu()  # stage, region, wave half, lane
     expect = (xs.sum(dim=(0, 1))).flip(0).reshape(128)  # wave w reads half 1 - w
     assert torch.equal(out.cpu(), expect)
+
+
+def _row_softmax_kernel():
+    """Softmax over each 16-lane row (the column set of an MFMA 16x16 output row): row max
+    and row sum by DPP rotates, exp2 / rcp on the transcendental unit."""
+
+    @txl.kernel()
+    def row_softmax(x: txl.Tensor((64,), "float32"), y: txl.Tensor((64,), "float32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=64))
+        lane = txl.lane_id()
+        dpp = txl.amdgcn.DPP
+        v = txl.alloc_local((1,), "float32")
+        m = txl.alloc_local((1,), "float32")
+        s = txl.alloc_local((1,), "float32")
+        txl.tensor_store(v, [0], txl.amdgcn.load(x.ptr_to([lane]), "float32"))
+        txl.tensor_store(m, [0], v[0])
+        for k in (8, 4, 2, 1):
+            txl.tensor_store(
+                m, [0], txl.max(m[0], txl.amdgcn.update_dpp(m[0], m[0], dpp.row_ror(k)))
+            )
+        txl.tensor_store(v, [0], txl.amdgcn.exp2(v[0] - m[0]))
+        txl.tensor_store(s, [0], v[0])
+        for k in (8, 4, 2, 1):
+            txl.tensor_store(s, [0], s[0] + txl.amdgcn.update_dpp(s[0], s[0], dpp.row_ror(k)))
+        txl.amdgcn.store(y.ptr_to([lane]), v[0] * txl.amdgcn.rcp(s[0]))
+
+    return row_softmax
+
+
+def test_row_softmax_uses_dpp_and_trans_unit():
+    asm = _row_softmax_kernel().source()
+    for ins in ("row_ror:8", "v_exp_f32", "v_rcp_f32"):
+        assert ins in asm, ins
+
+
+@requires_gfx950
+def test_row_softmax():
+    x = torch.randn(64, device="cuda") * 4
+    y = torch.empty_like(x)
+    _row_softmax_kernel().compile()(x, y)
+    torch.cuda.synchronize()
+    ref = torch.softmax(x.view(4, 16) * torch.log(torch.tensor(2.0)), dim=1).view(64)
+    torch.testing.assert_close(y, ref, rtol=1e-5, atol=1e-6)

@@ -281,9 +281,21 @@ class _CUDAProxy(_InstructionProxy):
 
 cuda = _CUDAProxy(_T.cuda)
 
+
 # The AMDGCN (CDNA3/CDNA4) instruction dialect: one call is one instruction, lowered
 # through the LLVM AMDGPU backend (tvm_tirx.backend.rocm.amdgcn).
-amdgcn = _InstructionProxy(_T.amdgcn)
+class _AmdgcnProxy(_InstructionProxy):
+    """txl.amdgcn: instructions through the policy proxy; encoding helpers and tables as-is."""
+
+    _PLAIN = frozenset({"SG", "DPP", "MFMA", "waitcnt_imm", "swizzle_bitmask"})
+
+    def __getattr__(self, name):
+        if name in self._PLAIN:
+            return getattr(object.__getattribute__(self, "_obj"), name)
+        return super().__getattr__(name)
+
+
+amdgcn = _AmdgcnProxy(_T.amdgcn)
 
 
 class _RocmNamespace:

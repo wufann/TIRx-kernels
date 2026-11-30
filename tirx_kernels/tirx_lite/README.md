@@ -275,7 +275,10 @@ asm = rotate.source()  # gfx950 assembly
   and scaled MFMA, ``load`` / ``store`` (``ds_read_b*`` / ``ds_write_b*`` for LDS,
   ``global_load`` / ``global_store`` for global memory, picked from the pointer), ``buffer_load``
   / ``buffer_store``, ``global_load_lds`` / ``buffer_load_lds`` (DMA into LDS), ``s_waitcnt``,
-  ``s_barrier``, ``s_setprio``, ``sched_group_barrier``, ``readfirstlane``, ``asm``. The low-level
+  ``s_barrier``, ``s_setprio``, ``sched_group_barrier``, cross-lane ``update_dpp`` (controls in
+  ``txl.amdgcn.DPP``) / ``ds_bpermute`` / ``ds_swizzle`` / ``permlane16_swap`` /
+  ``permlane32_swap`` / ``readlane``, transcendentals ``exp2`` / ``log2`` / ``rcp`` / ``rsq``,
+  ``readfirstlane``, ``asm``. The low-level
   IR contract applies unchanged: global and LDS memory is only touched by these
   instructions; register tensors are indexed directly. Bind value-returning instructions to
   a register tensor with ``txl.tensor_store`` so each runs once.
