@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright TIRx authors
 
-"""Shape -> kernel-variant dispatch for the BF16 GEMM (library-level view).
+"""Shape -> kernel-variant dispatch for the BF16 and MXFP4 GEMMs (library-level view).
 
-Candidates are ``bf16_gemm.py`` (TVMScript) variants and ``PINGPONG``, the 8-wave ping-pong
-TIRx-lite kernel (``txl_bf16_gemm_pingpong.py``); ``compile_variant`` builds either.
+BF16 candidates are ``bf16_gemm.py`` (TVMScript) variants and the 8-wave ping-pong TIRx-lite
+kernel (``txl_bf16_gemm_pingpong.py``) on several tiles, named ``pp{BM}x{BN}k{BK}``. MXFP4
+candidates are the 4-wave ``txl_mxfp4_gemm.py`` (``w4``) and the ping-pong kernel
+(``txl_mxfp4_gemm_pingpong.py``) on 256x256 / 128x128 tiles (``pp256``, ``pp128``).
+``compile_variant`` builds any of them.
 
 Single-shape tuning (CAKE's term) picks the best variant per shape by measurement; the
 library view also needs a rule for shapes it has not seen. Both are recorded here:
-``tune`` sweeps the candidates on a shape list and writes a JSON table; ``heuristic``
-is the fallback rule distilled from that table.
+``tune`` sweeps the candidates on a shape list and writes a JSON table; ``heuristic`` /
+``mxfp4_heuristic`` are the fallback rules distilled from those tables.
 
-Usage: python -m tirx_kernels.rocm.dispatch --tune [--shapes M,N,K ...] [--out table.json]
+Usage: python -m tirx_kernels.rocm.dispatch --tune [--kind bf16|mxfp4] [--shapes M,N,K ...]
+       [--out table.json]
 """
 
 import argparse
 import json
 import os
+import re
 
 import torch
 
@@ -25,9 +30,14 @@ import tvm_tirx
 from .bf16_gemm import BASE, VARIANTS, make_gemm_v1, target_for
 from .common import bench
 
-PINGPONG = "txl_pingpong"
+NUM_CU = 256  # MI350X / MI355X
+PINGPONG = "pp256x256k64"
 CANDIDATES = [
     PINGPONG,
+    "pp128x256k64",
+    "pp256x128k64",
+    "pp128x128k64",
+    "pp128x128k128",
     "w4e_prio_bf16_agpr",
     "w8e_prio_bf16",
     "t128_w4_bk64",
@@ -35,7 +45,7 @@ CANDIDATES = [
     "t128_w8_bk64",
     "t128_w8_bk128",
 ]
-NUM_CU = 256  # MI350X / MI355X
+MXFP4_CANDIDATES = ["w4", "pp256", "pp128"]
 SHAPES = [
     "8192,8192,8192",
     "4096,8192,2048",
@@ -46,82 +56,135 @@ SHAPES = [
     "2048,2048,4096",
     "2048,2048,2048",
 ]
+_PP = re.compile(r"pp(\d+)x(\d+)k(\d+)$")
 
 
 def heuristic(M, N, K):
-    """256x256 tiles on the 8-wave ping-pong schedule once they fill the GPU, else 128x128
-    (8 waves with BK=128 while the 128x128 tiles fit in one wave of CUs, else 4 waves with
-    BK=64).
+    """The 8-wave ping-pong kernel on the largest tile that still fills the GPU: 256x256 once
+    those tiles cover the 256 CUs, else 128x256, else 128x128 (BK=64 throughout). M and N
+    must be multiples of 128, K of 128.
 
-    Measured on MI355X (``--tune`` over 17 shapes, warm): the ping-pong kernel is the best
-    candidate on every shape with at least 256 tiles of 256x256 (5-14% over the 4-wave
-    ``w4e_prio_bf16_agpr``), and the rule picks the best (or a tie within 1%) on all 17."""
+    Measured on MI355X (``--tune`` over 20 shapes, warm): a ping-pong tile is the best
+    candidate on every shape and the rule picks it on all 20. Against the 4-wave / TVMScript
+    variants: 256x256 is 4-18% faster than ``w4e_prio_bf16_agpr``; 128x256 is 5-28% faster
+    than the best ``t128_*`` (8192x1024x2048: 796 -> 1035 TFLOPS); 128x128 is 5-15% faster.
+    256x128 and BK=128 tiles were never best."""
     if (M // 256) * (N // 256) >= NUM_CU:
-        return PINGPONG
-    tiles128 = (M // 128) * (N // 128)
-    return "t128_w8_bk128" if tiles128 <= NUM_CU else "t128_w4_bk64"
+        prefs = [PINGPONG, "pp128x256k64", "pp128x128k64"]
+    elif (M // 128) * (N // 256) >= NUM_CU:
+        prefs = ["pp128x256k64", "pp128x128k64"]
+    else:
+        prefs = ["pp128x128k64"]
+    for v in prefs:
+        if applicable(v, M, N, K):
+            return v
+    raise ValueError(f"no kernel for {M}x{N}x{K}: M, N must be multiples of 128, K of 128")
 
 
-def compile_variant(variant, M, N, K):
-    """The compiled kernel ``f(A, Bt, C)`` of a candidate (int16 / int16 / int32 views)."""
-    if variant == PINGPONG:
+def mxfp4_heuristic(M, N, K):
+    """Ping-pong on 256x256 tiles once they fill the GPU, else on 128x128 tiles.
+
+    Measured on MI355X (``--tune --kind mxfp4`` over 15 shapes, warm): the rule picks the best
+    candidate on all 15. 256x256 ping-pong is 5-9% faster than the 4-wave ``w4`` kernel on
+    full grids; on smaller grids 128x128 ping-pong is 1.2-2.0x faster than ``w4``."""
+    return "pp256" if (M // 256) * (N // 256) >= NUM_CU else "pp128"
+
+
+def _tile(variant):
+    m = _PP.match(variant)
+    if m:
+        return tuple(int(x) for x in m.groups())
+    cfg = {**BASE, **VARIANTS[variant]}
+    return cfg["BM"], cfg["BN"], cfg["BK"]
+
+
+def compile_variant(variant, M, N, K, kind="bf16"):
+    """The compiled kernel of a candidate: ``f(A, Bt, C)`` (int16 / int16 / int32 views) for
+    bf16, ``f(A, B, SA, SB, C)`` for mxfp4."""
+    if kind == "mxfp4":
+        if variant == "w4":
+            from .txl_mxfp4_gemm import make_mxfp4_gemm
+
+            return make_mxfp4_gemm(M, N, K).compile()
+        from .txl_mxfp4_gemm_pingpong import make_mxfp4_gemm_pingpong
+
+        t = int(variant[2:])
+        return make_mxfp4_gemm_pingpong(M, N, K, t, t).compile()
+    if _PP.match(variant):
         from .txl_bf16_gemm_pingpong import make_bf16_gemm_pingpong
 
-        return make_bf16_gemm_pingpong(M, N, K).compile()
+        return make_bf16_gemm_pingpong(M, N, K, *_tile(variant)).compile()
     return tvm_tirx.compile(make_gemm_v1(M, N, K, variant), target=target_for(variant))
 
 
-def applicable(variant, M, N, K):
-    cfg = {**BASE, **VARIANTS.get(variant, {})}
-    if variant == PINGPONG:
-        cfg = {"BM": 256, "BN": 256, "BK": 64}
-    return M % cfg["BM"] == 0 and N % cfg["BN"] == 0 and (K // cfg["BK"]) % 2 == 0
+def applicable(variant, M, N, K, kind="bf16"):
+    if kind == "mxfp4":
+        t = 256 if variant in ("w4", "pp256") else 128
+        return M % t == 0 and N % t == 0 and K % 512 == 0
+    BM, BN, BK = _tile(variant)
+    return M % BM == 0 and N % BN == 0 and (K // BK) % 2 == 0
 
 
-def run_variant(variant, M, N, K, a, bt, repeat):
-    f = compile_variant(variant, M, N, K)
+def _bf16_problem(M, N, K):
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    bt = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
     c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-    ai, bi, cf = (
-        a.view(torch.int16).flatten(),
-        bt.view(torch.int16).flatten(),
-        c.view(torch.int32).flatten(),
+    args = [
+        x.view(dt).flatten() for x, dt in ((a, torch.int16), (bt, torch.int16), (c, torch.int32))
+    ]
+    return args, c, (a @ bt.T).float(), (lambda: a @ bt.T)
+
+
+def _mxfp4_problem(M, N, K):
+    from .mxfp4_gemm import random_mxfp4, shuffle_scales
+
+    gen = torch.Generator().manual_seed(0)
+    pa, sa, da = random_mxfp4(M, K, gen)
+    pb, sb, db = random_mxfp4(N, K, gen)
+    args = [
+        x.cuda().view(torch.int32).flatten()
+        for x in (pa, pb, shuffle_scales(sa), shuffle_scales(sb))
+    ]
+    c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    return [*args, c.view(torch.int32).flatten()], c, (da.cuda() @ db.cuda().T).float(), None
+
+
+def tune(shapes, repeat, out, kind="bf16"):
+    candidates, rule = (
+        (MXFP4_CANDIDATES, mxfp4_heuristic) if kind == "mxfp4" else (CANDIDATES, heuristic)
     )
-    f(ai, bi, cf)
-    return c, min(bench(lambda: f(ai, bi, cf)) for _ in range(repeat))
-
-
-def tune(shapes, repeat, out):
     table = {}
     for shape in shapes:
         M, N, K = map(int, shape.split(","))
-        a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
-        bt = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
-        ref = a @ bt.T
-        t_ms = min(bench(lambda: a @ bt.T) for _ in range(repeat))
+        args, c, ref, torch_fn = (_mxfp4_problem if kind == "mxfp4" else _bf16_problem)(M, N, K)
+        t_ms = min(bench(torch_fn) for _ in range(repeat)) if torch_fn else None
         res = {}
-        for v in CANDIDATES:
-            if not applicable(v, M, N, K):
+        for v in candidates:
+            if not applicable(v, M, N, K, kind):
                 continue
-            c, ms = run_variant(v, M, N, K, a, bt, repeat)
-            err = ((c.float() - ref.float()).abs().max() / ref.float().abs().max()).item()
+            f = compile_variant(v, M, N, K, kind)
+            c.zero_()
+            f(*args)
+            err = ((c.float() - ref).abs().max() / ref.abs().max()).item()
             assert err < 1e-2, (shape, v, err)
-            res[v] = ms
-        best = min(res, key=res.get)
+            res[v] = min(bench(lambda: f(*args)) for _ in range(repeat))
+        best, pick = min(res, key=res.get), rule(M, N, K)
         flops = 2 * M * N * K
         table[shape] = {
             "best": best,
-            "heuristic": heuristic(M, N, K),
+            "heuristic": pick,
             "torch_ms": t_ms,
             "ms": res,
             "best_tflops": flops / res[best] / 1e9,
-            "heuristic_tflops": flops / res[heuristic(M, N, K)] / 1e9,
-            "torch_tflops": flops / t_ms / 1e9,
+            "heuristic_tflops": flops / res[pick] / 1e9,
         }
-        e = table[shape]
+        ref_note = f", torch {flops / t_ms / 1e9:.0f} TF" if t_ms else ""
         print(
-            f"[dispatch] {shape}: best {best} {e['best_tflops']:.0f} TF ({t_ms / res[best] * 100:.0f}% of torch), "
-            f"heuristic {e['heuristic']} {e['heuristic_tflops']:.0f} TF ({t_ms / res[e['heuristic']] * 100:.0f}%), "
-            f"torch {e['torch_tflops']:.0f} TF"
+            f"[dispatch {kind}] {shape}: best {best} {flops / res[best] / 1e9:.0f} TF, "
+            f"heuristic {pick} {flops / res[pick] / 1e9:.0f} TF{ref_note}; "
+            + " ".join(
+                f"{v}={res[best] / ms:.2f}" for v, ms in sorted(res.items(), key=lambda x: x[1])
+            )
         )
     if out:
         json.dump(table, open(out, "w"), indent=1)
@@ -131,13 +194,15 @@ def tune(shapes, repeat, out):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tune", action="store_true")
+    p.add_argument("--kind", choices=("bf16", "mxfp4"), default="bf16")
     p.add_argument("--shapes", nargs="*", default=SHAPES)
     p.add_argument("--repeat", type=int, default=3)
-    p.add_argument("--out", default="artifacts/rocm_bf16_gemm/dispatch_table.json")
+    p.add_argument("--out", default=None, help="JSON table (default artifacts/rocm_<kind>_gemm/)")
     args = p.parse_args()
     if args.tune:
-        os.makedirs(os.path.dirname(args.out), exist_ok=True)
-        tune(args.shapes, args.repeat, args.out)
+        out = args.out or f"artifacts/rocm_{args.kind}_gemm/dispatch_table.json"
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        tune(args.shapes, args.repeat, out, args.kind)
 
 
 if __name__ == "__main__":

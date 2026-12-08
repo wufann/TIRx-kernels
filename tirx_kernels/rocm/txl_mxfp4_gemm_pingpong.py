@@ -8,8 +8,10 @@ scales, ``v_mfma_scale_f32_16x16x128_f8f6f4`` accumulating in place through
 ``mfma_scale_acc``), on the schedule of ``txl_bf16_gemm_pingpong.py``:
 
 - 8 waves = two groups of 4 (one wave of each group per SIMD); group g computes rows
-  g*128 .. +128 of the 256x256 tile, wave q of a group columns q*64 .. +64 (8x4 MFMA tiles,
-  128 AGPR accumulators).
+  g*BM/2 .. +BM/2 of the tile, wave q of a group columns q*BN/4 .. +BN/4 (256x256: 8x4 MFMA
+  tiles, 128 AGPR accumulators; 128x128 for grids that 256x256 tiles do not fill).
+- Scale DMAs: chunk j of 32 rows (SA's chunks, then SB's) is loaded by wave j % 8, so every
+  wave issues the same number of loads per stage and one vmcnt fits all.
 - Per stage (256 fp4 of K): R0 reads both substeps' fragments and the stage's scale bytes,
   C0 substep 0, R1 issues this wave's DMAs (data and scales) of stage k + 2, C1 substep 1.
   Compute phases run at ``s_setprio 1``; the groups run one phase apart.
@@ -32,29 +34,33 @@ import tirx_kernels.tirx_lite as txl
 from .common import bench
 from .mxfp4_gemm import random_mxfp4, shuffle_scales
 
-BM = BN = 256
 BKI = 32  # int32 per tile row per stage (256 fp4 = 128 B)
 NW = 8
 NT = 64 * NW
-WTM, WTN = BM // 2, BN // 4  # 128x64 wave tile
-TM, TN = WTM // 16, WTN // 16  # 8x4 MFMA tiles per wave
 S = 2  # 16x16x128 k-substeps per stage
 CE = 4  # int32 per 16-byte chunk
 CPR = BKI // CE  # 16-byte chunks per row
 RPI = 64 // CPR  # rows per wave per data DMA
-SE = BM * BKI  # int32 per data stage buffer
-DMA_A = DMA_B = SE * 4 // 16 // NT
-SROWS = 32  # rows per wave per scale DMA (64 lanes x 4 B, 8 B per row)
-SDMA = BM // (NW * SROWS)  # scale DMAs per wave per operand
-LOADS_PER_STAGE = DMA_A + DMA_B + 2 * SDMA
+SROWS = 32  # rows per scale DMA (64 lanes x 4 B, 8 B per row)
 
 
-def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
-    """The traced ``txl.Kernel`` for one (M, N, K); M, N multiples of 256, K of 512."""
+def make_mxfp4_gemm_pingpong(M, N, K, BM=256, BN=256, prio=1, per_group=False):
+    """The traced ``txl.Kernel`` for one (M, N, K) on BMxBN tiles (256x256 or 128x128);
+    M, N multiples of the tile, K of 512. Wave tile (BM / 2) x (BN / 4)."""
+    WTM, WTN = BM // 2, BN // 4  # wave tile
+    TM, TN = WTM // 16, WTN // 16  # MFMA tiles per wave
+    DMA_A = BM * BKI * 4 // 16 // NT  # data DMAs per wave per stage
+    DMA_B = BN * BKI * 4 // 16 // NT
+    # scale DMAs: chunk j of SROWS rows (SA's rows, then SB's) goes to wave j % NW
+    SCH_A = BM // SROWS
+    SDMA = (BM + BN) // SROWS // NW  # scale DMAs per wave per stage
+    LOADS_PER_STAGE = DMA_A + DMA_B + SDMA
+    CPO = WTN // 8  # 16-byte chunks per row of the epilogue tile
     KI = K // 8  # int32 per row
     KS = K // 32  # scale bytes per row
     KT = K // (BKI * 8)
-    assert KT % 2 == 0 and M % BM == 0 and N % BN == 0 and SDMA >= 1
+    assert (BM, BN) in ((256, 256), (128, 128)) and (BM + BN) // SROWS % NW == 0
+    assert KT % 2 == 0 and M % BM == 0 and N % BN == 0
 
     @txl.kernel()
     def gemm(
@@ -66,8 +72,10 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
     ):
         txl.device_entry(
             launch=txl.rocm.LaunchConfig(grid=(N // BN, M // BM), block=NT),
-            # two waves per SIMD: 256 registers each, half of them accumulators
-            kernel_attrs=txl.rocm.KernelAttributes(agpr_accumulators=True, agpr_alloc=128),
+            # accumulators in AGPRs: TM * TN * 4 of them (128 for a 256x256 tile)
+            kernel_attrs=txl.rocm.KernelAttributes(
+                agpr_accumulators=True, agpr_alloc=max(TM * TN * 4, 32)
+            ),
         )
         bn, bm = txl.cta_id()
         w = txl.wave_id()
@@ -80,8 +88,8 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
                 tuple(
                     txl.alloc_tensor(shape, dtype, scope="shared")
                     for shape, dtype in (
-                        ((SE,), "int32"),  # A
-                        ((SE,), "int32"),  # B
+                        ((BM * BKI,), "int32"),  # A
+                        ((BN * BKI,), "int32"),  # B
                         ((BM * 4,), "uint16"),  # SA: a row's 8 stage bytes as 4 u16
                         ((BN * 4,), "uint16"),  # SB
                     )
@@ -99,8 +107,11 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
 
         def dma(stage, kt):
             As, Bs, SAs, SBs = slots[stage % 2]
-            for src, dst, row0, rows in ((A, As, bm * BM, BM), (Bt, Bs, bn * BN, BN)):
-                for i in range(DMA_A):
+            for src, dst, row0, rows, n in (
+                (A, As, bm * BM, BM, DMA_A),
+                (Bt, Bs, bn * BN, BN, DMA_B),
+            ):
+                for i in range(n):
                     row = (i * NW + w) * RPI + lane // CPR
                     txl.amdgcn.buffer_load_lds(
                         src.ptr_to([row0 * KI]),
@@ -109,17 +120,32 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
                         ((w * RPI + lane // CPR) * KI + ((lane % CPR) ^ (row % 8)) * CE) * 4,
                         (i * NW * RPI * KI + kt * BKI) * 4,
                     )
+
             # scales: lane -> row lane//2, 4-byte half lane%2 of the row's 8 stage bytes
-            for src, dst, row0, rows in ((SA, SAs, bm * BM, BM), (SB, SBs, bn * BN, BN)):
-                for i in range(SDMA):
-                    txl.amdgcn.buffer_load_lds(
-                        src.ptr_to([row0 * KS // 4]),
-                        rows * KS,
-                        dst.ptr_to([(i * NW + w) * SROWS * 4]),
-                        (w * SROWS + lane // 2) * KS + (lane % 2) * 4,
-                        i * NW * SROWS * KS + kt * 8,
-                        4,
-                    )
+            def scale_dma(src, dst, row0, rows, ch):
+                txl.amdgcn.buffer_load_lds(
+                    src.ptr_to([row0 * KS // 4]),
+                    rows * KS,
+                    dst.ptr_to([ch * SROWS * 4]),
+                    (lane // 2) * KS + (lane % 2) * 4,
+                    ch * SROWS * KS + kt * 8,
+                    4,
+                )
+
+            for i in range(SDMA):
+                lo, hi = i * NW, (i + 1) * NW  # chunks of this round: lo + w
+                ops_a = (SA, SAs, bm * BM, BM, lo + w)
+                ops_b = (SB, SBs, bn * BN, BN, lo + w - SCH_A)
+                if hi <= SCH_A:
+                    scale_dma(*ops_a)
+                elif lo >= SCH_A:
+                    scale_dma(*ops_b)
+                else:  # the round straddles SA and SB: one load per wave either way
+                    with txl.if_(lo + w < SCH_A):
+                        with txl.then_():
+                            scale_dma(*ops_a)
+                        with txl.else_():
+                            scale_dma(*ops_b)
 
         def read_frags(stage, group):
             As, Bs, SAs, SBs = slots[stage % 2]
@@ -195,33 +221,49 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
             stage(KT - 1, group, last=True)
 
         def epilogue(buf, off, group, wq):
-            """Wave ``wq`` of ``group``: its 128x64 bf16 tile through 16 KB of LDS (rows of 8
-            chunks of 16 B, chunk index XOR-swizzled by row % 8), then 16 B per lane to C."""
+            """Wave ``wq`` of ``group``: its bf16 tile through LDS at ``buf[off:]`` (int32; rows
+            of CPO 16-byte chunks, chunk index XOR-swizzled by row % CPO), then 16 B per lane."""
             for ti in range(TM):
                 for tj in range(TN):
                     for j in range(2):
                         row = ti * 16 + lane % 16
-                        c = (tj * 2 + (lane // 16) // 2) ^ (lane % 8)
+                        c = (tj * 2 + (lane // 16) // 2) ^ (lane % CPO)
                         a = (ti * TN + tj) * 4 + 2 * j
                         txl.amdgcn.store(
-                            buf.ptr_to([off + (row * 8 + c) * 4 + ((lane // 16) % 2) * 2 + j]),
+                            buf.ptr_to([off + (row * CPO + c) * 4 + ((lane // 16) % 2) * 2 + j]),
                             txl.amdgcn.cvt_pk_bf16_f32(acc[a], acc[a + 1]),
                         )
             for it in range(WTM * WTN // 8 // 64):
-                r = it * 64 + lane  # 16-byte chunk r: row r // 8, chunk r % 8
+                r = it * 64 + lane  # 16-byte chunk r: row r // CPO, chunk r % CPO
                 txl.amdgcn.store(
                     C.ptr_to(
                         [
-                            (bm * BM + group * WTM + r // 8) * (N // 2)
+                            (bm * BM + group * WTM + r // CPO) * (N // 2)
                             + (bn * BN + wq * WTN) // 2
-                            + (r % 8) * 4
+                            + (r % CPO) * 4
                         ]
                     ),
                     txl.amdgcn.load(
-                        buf.ptr_to([off + ((r // 8) * 8 + ((r % 8) ^ ((r // 8) % 8))) * 4]),
+                        buf.ptr_to(
+                            [off + ((r // CPO) * CPO + ((r % CPO) ^ ((r // CPO) % CPO))) * 4]
+                        ),
                         "int32x4",
                     ),
                 )
+
+        # epilogue regions (int32): each wave's tile in one of the four data buffers
+        tile_i32 = WTM * WTN // 2
+        regions = []
+        for buf, rows in (
+            (slots[0][0], BM),
+            (slots[0][1], BN),
+            (slots[1][0], BM),
+            (slots[1][1], BN),
+        ):
+            size = rows * BKI
+            for off in range(0, size - tile_i32 + 1, tile_i32):
+                regions.append((buf, off))
+        assert len(regions) >= NW, "the epilogue tiles do not fit in the data buffers"
 
         for i in range(TM * TN * 4):
             txl.tensor_store(acc, [i], txl.float32(0))
@@ -235,16 +277,9 @@ def make_mxfp4_gemm_pingpong(M, N, K, prio=1, per_group=False):
         # back before their accumulators are read (16x16x128: 8 passes)
         txl.amdgcn.asm("s_nop 7\n\ts_nop 7\n\ts_nop 7\n\ts_nop 7", "")
         txl.amdgcn.s_barrier()
-        # each wave stages its tile through half of one of the four data buffers
-        bufs = (slots[0][0], slots[0][1], slots[1][0], slots[1][1])
         for wave in range(NW):
             with txl.if_(w == wave), txl.then_():
-                epilogue(
-                    bufs[wave // 2],
-                    (wave % 2) * WTM * WTN // 2,
-                    wave // (NW // 2),
-                    wave % (NW // 2),
-                )
+                epilogue(*regions[wave], wave // (NW // 2), wave % (NW // 2))
 
     return gemm
 
