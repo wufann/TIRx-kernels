@@ -65,7 +65,7 @@ from .smem import (
     smem_desc_add_16B_offset,
     smem_pool,
 )
-from .specialize import specialize, tid_in_role, warp_id_in_role
+from .specialize import specialize, tid_in_role, warp_id_in_role, wave_id_in_role
 
 # ---------------------------------------------------------------------------
 # Explicit statement helpers
@@ -568,4 +568,5 @@ __all__ = [
     "warp_id",
     "warp_id_in_role",
     "wave_id",
+    "wave_id_in_role",
 ]

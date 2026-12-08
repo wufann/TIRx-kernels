@@ -6,6 +6,11 @@ The primitive owns the one kernel-level structural fact neither PTX nor the
 in-tree ``lang`` helpers carry: which warps run which role. It emits the
 dispatch guard plus ``setmaxnreg``, and checks the invariants the hardware
 requires but nothing else verifies.
+
+On a ROCm entry the unit is the 64-lane wave: roles own wave ranges and dispatch
+on ``txl.wave_id()`` (wave-uniform, so the guards are scalar branches). CDNA has
+no ``setmaxnreg``, so ``regs=``, ``warpgroup`` and ``register_scope`` are
+CUDA-only; a role may instead raise its issue priority (``prio=``, ``s_setprio``).
 """
 
 from __future__ import annotations
@@ -26,9 +31,19 @@ _REGS_MAX = 256
 _REGS_GRANULARITY = 8
 
 
+def _unit_id(session):
+    """The id roles dispatch on: the warp on CUDA, the wave on ROCm (both uniform)."""
+    return session.wave_id() if session.platform == "rocm" else session.warp_id()
+
+
 def _validate_register_target(session, kind, name, regs):
     if regs is None:
         return
+    if session.platform == "rocm":
+        raise ValueError(
+            f"{kind} {name!r} asks for regs={regs}, but CDNA has no setmaxnreg: a wave's "
+            "registers are fixed at launch (txl.rocm.KernelAttributes for occupancy)"
+        )
     if regs % _REGS_GRANULARITY:
         raise ValueError(f"{kind} {name!r} regs={regs} is not a multiple of {_REGS_GRANULARITY}")
     if not _REGS_MIN <= regs <= _REGS_MAX:
@@ -78,7 +93,7 @@ class WarpGroup:
     def __enter__(self):
         if self.owner.active is not None or self.owner.active_group is not None:
             raise RuntimeError(f"warpgroup {self.name!r} cannot nest inside another role scope")
-        warp_id = self.owner.session.warp_id()
+        warp_id = _unit_id(self.owner.session)
         cond = tvm_tirx.tirx.all(self.first_warp <= warp_id, warp_id <= self.warps[-1])
         self._frames = [T.if_(cond), T.then_()]
         self.owner.dispatch.append((self._frames[0].condition, self))
@@ -104,11 +119,12 @@ class WarpGroup:
 class Role:
     """One warp role. Use as a context manager: ``with role:``."""
 
-    def __init__(self, owner, name, warps, regs, when, group, register_scope):
+    def __init__(self, owner, name, warps, regs, when, group, register_scope, prio=None):
         self.owner = owner
         self.name = name
         self.warps = list(warps)
         self.regs = regs
+        self.prio = prio
         self.when = when
         self.group = group
         self.register_scope = register_scope
@@ -131,7 +147,7 @@ class Role:
                 f"role {self.name!r} does not belong to active warpgroup "
                 f"{self.owner.active_group.name!r}"
             )
-        warp_id = self.owner.session.warp_id()
+        warp_id = _unit_id(self.owner.session)
         if self.group is None:
             role_warp_id = warp_id
             lo, hi = self.first_warp, self.warps[-1]
@@ -160,11 +176,15 @@ class Role:
         if self.regs is not None and self.register_scope is None:
             direction = "inc" if self.regs > self.owner.session.entry_regs else "dec"
             T.ptx[f"setmaxnreg.{direction}.sync.aligned.u32"](self.regs)
+        if self.prio:
+            T.amdgcn.s_setprio(self.prio)
         self.owner.active = self
         return self
 
     def __exit__(self, *exc):
         self.owner.active = None
+        if self.prio and exc[0] is None:
+            T.amdgcn.s_setprio(0)
         for frame in reversed(self._frames):
             frame.__exit__(*exc)
         self._frames = None
@@ -191,8 +211,23 @@ class Specialize:
         # order. Consumed by chain_dispatch once the body is built.
         self.dispatch = []
 
-    def role(self, name, warps, regs=None, when=None, group=None, register_scope=None):
+    def role(
+        self,
+        name,
+        warps=None,
+        regs=None,
+        when=None,
+        group=None,
+        register_scope=None,
+        *,
+        waves=None,
+        prio=None,
+    ):
         """Declare a role and, optionally, its absolute register target.
+
+        On ROCm the role owns ``waves=`` (64-lane waves; ``warps=`` is accepted as
+        the same thing) and may set ``prio=``: ``s_setprio(prio)`` on entering the
+        role body and ``s_setprio(0)`` on leaving it.
 
         A ``regs=`` target requires the kernel to set ``min_blocks_per_sm``;
         that pinned entry allocation is the single source of truth for whether
@@ -202,6 +237,20 @@ class Specialize:
         inherits that scope's target for budget validation without re-emitting
         its transition inside the functional role.
         """
+        rocm = self.session.platform == "rocm"
+        if waves is not None:
+            if not rocm:
+                raise ValueError(f"role {name!r}: waves= is the ROCm unit; use warps= on CUDA")
+            if warps is not None:
+                raise ValueError(f"role {name!r}: give warps= or waves=, not both")
+            warps = waves
+        if warps is None:
+            raise ValueError(f"role {name!r} needs {'waves' if rocm else 'warps'}=")
+        if prio is not None:
+            if not rocm:
+                raise ValueError(f"role {name!r}: prio= (s_setprio) is ROCm-only")
+            if not 0 <= prio <= 3:
+                raise ValueError(f"role {name!r}: s_setprio levels are 0..3, got {prio}")
         warps = sorted(set(warps)) if not isinstance(warps, int) else [warps]
         if not warps:
             raise ValueError(f"role {name!r} owns no warps")
@@ -241,12 +290,17 @@ class Specialize:
                 raise ValueError(
                     f"role {name!r} and role {other.name!r} both claim warp(s) {overlap}"
                 )
-        role = Role(self, name, warps, regs, when, group, register_scope)
+        role = Role(self, name, warps, regs, when, group, register_scope, prio)
         self.roles.append(role)
         return role
 
     def warpgroup(self, name, warps, regs=None):
         """Declare one aligned four-warp scope shared by narrower roles."""
+        if self.session.platform == "rocm":
+            raise ValueError(
+                f"warpgroup {name!r}: warpgroups are the setmaxnreg unit, which CDNA lacks; "
+                "declare plain roles over wave ranges"
+            )
         warps = sorted(set(warps)) if not isinstance(warps, int) else [warps]
         if len(warps) != 4 or warps != list(range(warps[0], warps[0] + 4)):
             raise ValueError(f"warpgroup {name!r} must own four contiguous warps")
@@ -270,6 +324,8 @@ class Specialize:
         the original warp-uniform predicate. txl emits only ``setmaxnreg`` and
         owns its participant metadata and CTA register-budget validation.
         """
+        if self.session.platform == "rocm":
+            raise ValueError(f"register scope {name!r}: CDNA has no setmaxnreg")
         warps = sorted(set(warps)) if not isinstance(warps, int) else [warps]
         if not warps:
             raise ValueError(f"register scope {name!r} owns no warps")
@@ -397,18 +453,23 @@ class Specialize:
     def finalize(self):
         """Check the partition invariants. Called when the kernel body ends."""
         total = self.session.warps
+        unit = "wave" if self.session.platform == "rocm" else "warp"
         owned = []
         for role in self.roles:
             owned.extend(role.warps)
         missing = sorted(set(range(total)) - set(owned))
         extra = sorted(w for w in owned if w >= total or w < 0)
         if extra:
-            raise ValueError(f"roles claim warp(s) {extra} but the kernel is {total} warps wide")
+            raise ValueError(
+                f"roles claim {unit}(s) {extra} but the kernel is {total} {unit}s wide"
+            )
         if missing:
             raise ValueError(
-                f"warp(s) {missing} belong to no role; txl.specialize must partition "
+                f"{unit}(s) {missing} belong to no role; txl.specialize must partition "
                 f"0..{total - 1} exactly"
             )
+        if self.session.platform == "rocm":
+            return  # no register transitions to validate
 
         for scope in self.register_scopes:
             if scope.emissions != 1:
@@ -555,11 +616,6 @@ def specialize(chain_dispatch: bool = True):
         delta, so the trade is re-measured per kernel rather than inherited
         from this docstring.
     """
-    if _entry.current().platform == "rocm":
-        raise RuntimeError(
-            "txl.specialize() (warp roles with setmaxnreg) is not available on ROCm yet; "
-            "branch on txl.wave_id() directly"
-        )
     session = _entry.current()
     if session.specialize is not None:
         raise RuntimeError("txl.specialize() was already called for this kernel")
@@ -571,7 +627,8 @@ def _active_role():
     session = _entry.current()
     if session.specialize is None or session.specialize.active is None:
         raise RuntimeError(
-            "txl.tid_in_role() / txl.warp_id_in_role() are only defined inside a `with role:` block"
+            "txl.tid_in_role() / txl.warp_id_in_role() / txl.wave_id_in_role() are only defined "
+            "inside a `with role:` block"
         )
     return session, session.specialize.active
 
@@ -580,17 +637,36 @@ def tid_in_role():
     """Flattened thread index within the active role."""
     session, role = _active_role()
     if role.group is not None:
-        return warp_id_in_role() * 32 + session.lane_id
+        return _unit_in_role(session, role) * 32 + session.lane_id
     if role.first_warp == 0:
         return session.thread_id
-    return session.thread_id - role.first_warp * 32
+    return session.thread_id - role.first_warp * session.wave_size
+
+
+def _unit_in_role(session, role):
+    unit_id = _unit_id(session)
+    if role.group is not None:
+        return unit_id % role.group.n_warps - (role.first_warp - role.group.first_warp)
+    if role.first_warp == 0:
+        return unit_id
+    return unit_id - role.first_warp
 
 
 def warp_id_in_role():
     """Warp index within the active role."""
     session, role = _active_role()
-    if role.group is not None:
-        return session.warp_id() % role.group.n_warps - (role.first_warp - role.group.first_warp)
-    if role.first_warp == 0:
-        return session.warp_id()
-    return session.warp_id() - role.first_warp
+    if session.platform == "rocm":
+        raise RuntimeError(
+            "txl.warp_id_in_role() is CUDA's warp; on ROCm use txl.wave_id_in_role()"
+        )
+    return _unit_in_role(session, role)
+
+
+def wave_id_in_role():
+    """Wave index within the active role (ROCm, 64-lane waves)."""
+    session, role = _active_role()
+    if session.platform != "rocm":
+        raise RuntimeError(
+            "txl.wave_id_in_role() is the ROCm wave; on CUDA use txl.warp_id_in_role()"
+        )
+    return _unit_in_role(session, role)

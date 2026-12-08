@@ -135,7 +135,8 @@ class RocmSession(Session):
     """Trace-time state of a ROCm (CDNA, wave64) entry.
 
     ``warps`` counts 64-lane waves. There is no register-redistribution model
-    (CDNA has no ``setmaxnreg``), no shared-memory pool and no role partition yet.
+    (CDNA has no ``setmaxnreg``) and no shared-memory pool; ``txl.specialize`` roles own
+    wave ranges.
     """
 
     platform = "rocm"
@@ -356,6 +357,8 @@ class _DeviceEntry:
             return
         try:
             if self.session.platform == "rocm":
+                if exc_type is None and self.session.specialize is not None:
+                    self.session.specialize.finalize()
                 for frame in reversed(self.session.frames):
                     frame.__exit__(exc_type, exc_value, traceback)
                 return

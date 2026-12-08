@@ -288,8 +288,12 @@ asm = rotate.source()  # gfx950 assembly
   ``llvm_options``.
 - LDS: allocate each buffer with ``txl.alloc_tensor(shape, dtype, scope="shared")`` -- one
   allocation per pipeline stage, so LLVM can tell a DMA into one stage from a read of another.
-  ``txl.smem_pool()`` (the CUDA descriptor pool) and ``txl.specialize()`` (warp roles with
-  ``setmaxnreg``) are not available on ROCm.
+  ``txl.smem_pool()`` (the CUDA descriptor pool) is not available on ROCm.
+- ``txl.specialize()`` roles own 64-lane wave ranges: ``sp.role(name, waves=[...], prio=...)``
+  dispatches on ``txl.wave_id()`` (scalar branches); ``txl.wave_id_in_role()`` and
+  ``txl.tid_in_role()`` are role-relative. ``prio=`` raises the wave priority (``s_setprio``)
+  for the role body. CDNA has no ``setmaxnreg``, so ``regs=``, ``warpgroup`` and
+  ``register_scope`` raise.
 - ``txl.rocm.LdsRing`` drives a multi-stage LDS ring at trace time: ``issued(stage, loads)``
   records the stage's DMAs (``other_loads(n)`` other vector loads), ``acquire(stage)`` emits the
   loosest ``s_waitcnt vmcnt`` that covers it plus ``s_barrier`` and returns its buffers. A slot
@@ -298,6 +302,12 @@ asm = rotate.source()  # gfx950 assembly
   time, reading a region before a sync covered its loads and refilling a region read since the
   last barrier. ``txl.rocm.interleave(n_mfma, fillers, lead=...)`` emits the "N MFMAs, one
   filler" ``sched_group_barrier`` pattern.
+- ``txl.rocm.PingPong(txl.wave_id(), num_waves=8)`` runs the waves as two groups one phase
+  apart: ``pp.run(program)`` traces ``program(group)`` per group, whose ``with pp.memory():`` /
+  ``with pp.compute():`` phases each end in ``s_barrier`` (compute phases under ``s_setprio``);
+  group 1 starts with one extra barrier and group 0 ends with one, so one group's memory phase
+  overlaps the other's MFMAs. The groups must emit the same phase sequence (checked at trace
+  time).
 
 The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
 ``txl_mxfp4_gemm.py``.

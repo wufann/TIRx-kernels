@@ -51,11 +51,7 @@ def test_rocm_entry_traces_waves_and_attributes():
 
 @pytest.mark.parametrize(
     ("body", "message"),
-    [
-        (lambda: txl.warp_id(), "txl.wave_id"),
-        (lambda: txl.smem_pool(), "alloc_tensor"),
-        (lambda: txl.specialize(), "wave_id"),
-    ],
+    [(lambda: txl.warp_id(), "txl.wave_id"), (lambda: txl.smem_pool(), "alloc_tensor")],
 )
 def test_cuda_only_apis_explain_themselves(body, message):
     with pytest.raises(RuntimeError, match=message):
@@ -359,3 +355,200 @@ def test_amdgcn_memory_ops():
         for e in range(8):
             expected[lane, e] = rows[base + 2 * e + (lane % 16) // 8, lane % 8]
     assert torch.equal(got, expected)
+
+
+# ----------------------------------------------------------------------------- wave roles
+
+
+def _roles_kernel(prio=2, chain=True):
+    """Wave 0 fills LDS with 3 * x[:256]; waves 1..3 prefetch their part of x[64:] before the
+    barrier and add the LDS slot of the next consumer wave after it:
+    out[w, l] = 3 * x[(w + 1) % 3, l] + x[1 + w, l] (64-element rows)."""
+
+    @txl.kernel()
+    def roles(x: txl.Tensor((256,), "int32"), out: txl.Tensor((192,), "int32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=256))
+        lane = txl.lane_id()
+        sp = txl.specialize(chain_dispatch=chain)
+        producer = sp.role("producer", waves=[0])
+        consumer = sp.role("consumer", waves=[1, 2, 3], prio=prio)
+        S = txl.alloc_tensor((256,), "int32", scope="shared")
+        v = txl.alloc_local((4,), "int32")
+        with producer:
+            txl.tensor_store(
+                v, [txl.Ramp(0, 1, 4)], txl.amdgcn.load(x.ptr_to([lane * 4]), "int32x4")
+            )
+            for i in range(4):
+                txl.tensor_store(v, [i], v[i] * 3)
+            txl.amdgcn.store(S.ptr_to([lane * 4]), v[txl.Ramp(0, 1, 4)])
+            txl.amdgcn.s_waitcnt(lgkmcnt=0)
+        with consumer:
+            txl.tensor_store(v, [1], txl.amdgcn.load(x.ptr_to([64 + txl.tid_in_role()]), "int32"))
+        txl.amdgcn.s_barrier()
+        with consumer:
+            w = txl.wave_id_in_role()
+            txl.tensor_store(
+                v, [0], txl.amdgcn.load(S.ptr_to([((w + 1) % 3) * 64 + lane]), "int32")
+            )
+            txl.amdgcn.store(out.ptr_to([txl.tid_in_role()]), v[0] + v[1])
+
+    return roles
+
+
+def test_specialize_wave_roles_trace():
+    k = _roles_kernel()
+    text = k.func.script()
+    # roles dispatch on the readfirstlane'd wave id; the consumer raises then restores priority
+    assert "if wave_id == 0:" in text and "if wave_id >= 1 and wave_id <= 3:" in text, text
+    assert text.count("s.setprio") == 4, text
+    asm = k.source()
+    assert "s_setprio 2" in asm and "s_setprio 0" in asm
+
+
+def test_specialize_chains_adjacent_wave_roles():
+    """The producer / consumer guards are adjacent statements: one if / else-if."""
+
+    def elses(kernel):
+        return kernel.func.script().count("else:")
+
+    assert elses(_roles_kernel(chain=True)) == elses(_roles_kernel(chain=False)) + 1 == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (lambda sp: sp.role("a", waves=[0], regs=128), "no setmaxnreg"),
+        (lambda sp: sp.warpgroup("g", [0, 1, 2, 3]), "setmaxnreg unit"),
+        (lambda sp: sp.register_scope("r", [0, 1, 2, 3], 128), "no setmaxnreg"),
+        (lambda sp: sp.role("a", waves=[0, 2]), "not contiguous"),
+        (lambda sp: sp.role("a", warps=[0], waves=[0]), "not both"),
+        (lambda sp: sp.role("a", waves=[0], prio=4), "0..3"),
+        (lambda sp: sp.role("a", waves=[0]), r"wave\(s\) \[1\] belong to no role"),
+        (lambda sp: sp.role("a", waves=[0, 1, 2]), r"wave\(s\) \[2\]"),
+    ],
+)
+def test_specialize_wave_role_checks(body, message):
+    with pytest.raises(ValueError, match=message):
+
+        @txl.kernel()
+        def k(out: txl.Tensor((64,), "int32")):
+            txl.device_entry(launch=_launch(grid=1, block=128))
+            body(txl.specialize())
+
+
+def test_specialize_wave_coordinates():
+    with pytest.raises(RuntimeError, match="wave_id_in_role"):
+
+        @txl.kernel()
+        def k(out: txl.Tensor((64,), "int32")):
+            txl.device_entry(launch=_launch(grid=1, block=128))
+            sp = txl.specialize()
+            with sp.role("all", waves=[0, 1]):
+                txl.warp_id_in_role()
+
+
+@requires_gfx950
+def test_specialize_wave_roles():
+    x = torch.randint(-1000, 1000, (256,), dtype=torch.int32, device="cuda")
+    out = torch.zeros(192, dtype=torch.int32, device="cuda")
+    _roles_kernel().compile()(x, out)
+    torch.cuda.synchronize()
+    rows = x.view(4, 64).cpu()
+    expect = 3 * rows[[1, 2, 0]] + rows[1:]
+    assert torch.equal(out.cpu(), expect.reshape(192))
+
+
+# ----------------------------------------------------------------------------- ping-pong
+
+KT_PP = 5
+
+
+def _pingpong_kernel(prio=1):
+    """8 waves in two groups of 4. Each step k, a group's memory phase copies its slice of
+    x[k] into the group's LDS buffer and its compute phase accumulates (k + 1) * the slot of
+    the next wave of the group; out[g, w] = sum_k (k + 1) * x[k, g, (w + 1) % 4]."""
+
+    @txl.kernel()
+    def pingpong(x: txl.Tensor((KT_PP * 512,), "int32"), out: txl.Tensor((512,), "int32")):
+        txl.device_entry(launch=txl.rocm.LaunchConfig(grid=1, block=512))
+        lane = txl.lane_id()
+        pp = txl.rocm.PingPong(txl.wave_id(), num_waves=8, prio=prio)
+        w = pp.wave_in_group()
+        bufs = [txl.alloc_tensor((256,), "int32", scope="shared") for _ in range(2)]
+        acc = txl.alloc_local((1,), "int32")
+        v = txl.alloc_local((1,), "int32")
+        txl.tensor_store(acc, [0], txl.int32(0))
+
+        def program(group):
+            S = bufs[group]
+            with txl.serial(KT_PP) as k:
+                with pp.memory(lgkmcnt=0):
+                    src = x.ptr_to([k * 512 + group * 256 + w * 64 + lane])
+                    txl.tensor_store(v, [0], txl.amdgcn.load(src, "int32"))
+                    txl.amdgcn.store(S.ptr_to([w * 64 + lane]), v[0])
+                with pp.compute(lgkmcnt=0):
+                    txl.tensor_store(
+                        v, [0], txl.amdgcn.load(S.ptr_to([((w + 1) % 4) * 64 + lane]), "int32")
+                    )
+                    txl.tensor_store(acc, [0], acc[0] + v[0] * (k + 1))
+            txl.amdgcn.store(out.ptr_to([group * 256 + w * 64 + lane]), acc[0])
+
+        assert pp.run(program) == ["memory", "compute"]
+
+    return pingpong
+
+
+def test_pingpong_schedule():
+    asm = _pingpong_kernel().source()
+    # per group (LLVM unrolls the step loop): 2 phase barriers per step + the lead (group 1)
+    # or tail (group 0) barrier
+    assert asm.count("s_barrier") == 2 * (2 * KT_PP + 1), asm
+    assert asm.count("s_setprio 1") == asm.count("s_setprio 0") == 2 * KT_PP, asm
+    assert "s_setprio" not in _pingpong_kernel(prio=None).source()
+
+
+def test_pingpong_checks():
+    def trace(program):
+        @txl.kernel()
+        def k(out: txl.Tensor((64,), "int32")):
+            txl.device_entry(launch=_launch(grid=1, block=512))
+            pp = txl.rocm.PingPong(txl.wave_id(), num_waves=8)
+            pp.run(lambda g: program(pp, g))
+
+    def uneven(pp, g):
+        with pp.memory():
+            pass
+        if g == 0:
+            with pp.compute():
+                pass
+
+    def twice(pp, g):
+        with pp.memory():
+            pass
+        with pp.memory():
+            pass
+
+    def nested(pp, g):
+        with pp.memory(), pp.compute():
+            pass
+
+    with pytest.raises(ValueError, match="phase sequences differ"):
+        trace(uneven)
+    with pytest.raises(ValueError, match="two memory phases in a row"):
+        trace(twice)
+    with pytest.raises(ValueError, match="do not nest"):
+        trace(nested)
+    with pytest.raises(ValueError, match="even number"):
+        txl.rocm.PingPong(0, num_waves=3)
+
+
+@requires_gfx950
+def test_pingpong():
+    x = torch.randint(-1000, 1000, (KT_PP * 512,), dtype=torch.int32, device="cuda")
+    out = torch.zeros(512, dtype=torch.int32, device="cuda")
+    _pingpong_kernel().compile()(x, out)
+    torch.cuda.synchronize()
+    xs = x.view(KT_PP, 2, 4, 64).cpu()
+    weights = torch.arange(1, KT_PP + 1, dtype=torch.int32).view(KT_PP, 1, 1, 1)
+    expect = (xs * weights).sum(dim=0).roll(-1, dims=1).reshape(512).to(torch.int32)
+    assert torch.equal(out.cpu(), expect)
