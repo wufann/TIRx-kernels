@@ -64,3 +64,24 @@ def bench(fn, iters=30):
         fn()
     torch.cuda.synchronize()
     return (time.perf_counter() - t0) * 1e3 / iters
+
+
+_FLUSH = []
+
+
+def bench_cold(fn, iters=30):
+    """Median ms of ``fn`` after reading a 512 MB buffer (evicts L2 and MALL without dirty
+    write-backs), timed with events per call: the cold-cache view of one launch."""
+    if not _FLUSH:
+        _FLUSH.append(torch.zeros(512 * 1024 * 1024 // 8, dtype=torch.int64, device="cuda"))
+    fn()
+    times = []
+    for _ in range(iters):
+        torch.sum(_FLUSH[0])
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[len(times) // 2]

@@ -99,7 +99,13 @@ def test_txl_bf16_gemm():
 @requires_gfx950
 @pytest.mark.parametrize(
     ("tile", "K"),
-    [((256, 256, 64), 128), ((256, 256, 64), 512), ((128, 256, 64), 512), ((128, 128, 128), 512)],
+    [
+        ((256, 256, 64), 128),
+        ((256, 256, 64), 512),
+        ((128, 256, 64), 512),
+        ((128, 128, 128), 512),
+        ((256, 192, 64), 512),  # N = 256: the second tile column is partial (64 of 192)
+    ],
 )
 def test_txl_bf16_gemm_pingpong(tile, K):
     from tirx_kernels.rocm.txl_bf16_gemm_pingpong import make_bf16_gemm_pingpong
@@ -602,7 +608,10 @@ def test_dispatch_rules():
     assert heuristic(8192, 1024, 2048) == "pp128x256k64"
     assert heuristic(2048, 2048, 2048) == "pp128x128k64"
     assert heuristic(1152, 1152, 1024) == "pp128x128k64"
-    with pytest.raises(ValueError, match="multiples of 128"):
+    assert heuristic(2048, 11008, 4096) == "pp256x192k64"  # 1.34 waves of 256x256 tiles
+    assert heuristic(4096, 11008, 4096) == "pp256x256k64"
+    assert heuristic(3072, 4096, 4096) == "pp256x256k64"  # 0.75 wave beats 3 of 128x128
+    with pytest.raises(ValueError, match="multiple of 128"):
         heuristic(2048, 2048, 192)
     assert mxfp4_heuristic(4096, 4096, 4096) == "pp256"
     assert mxfp4_heuristic(2048, 4096, 4096) == "pp128"

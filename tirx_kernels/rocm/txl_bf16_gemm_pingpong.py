@@ -39,14 +39,34 @@ from .common import bench, loop_summary
 
 NW = 8
 NT = 64 * NW
+NUM_XCD = 8  # MI350X / MI355X: workgroup i is dispatched to XCD i % 8
 
 
-def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=False):
+def tile_order(bx, by, gn, gm, group_m):
+    """(bn, bm) of workgroup (bx, by) on a gn x gm tile grid.
+
+    ``group_m=None``: the launch order. Otherwise XCD-aware grouped order: XCD x (which gets
+    the workgroups with linear id L, L % 8 == x) takes the contiguous logical tiles
+    t = x * T/8 + L // 8, and logical tiles run down ``group_m`` tile rows before moving to
+    the next column, so the workgroups sharing an L2 also share A rows and B columns. Needs
+    T % 8 == 0 (else the launch order is kept); ``group_m`` is halved until it divides gm."""
+    total = gn * gm
+    if group_m is None or total % NUM_XCD:
+        return bx, by
+    while gm % group_m:
+        group_m //= 2
+    lin = by * gn + bx
+    t = (lin % NUM_XCD) * (total // NUM_XCD) + lin // NUM_XCD
+    return (t % (group_m * gn)) // group_m, (t // (group_m * gn)) * group_m + t % group_m
+
+
+def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=False, group_m=4):
     """The traced ``txl.Kernel`` for one (M, N, K) on BMxBN tiles with BK-deep stages.
 
-    BM, BN in {128, 256}, BK in {64, 128}; M, N multiples of the tile, K of 2 * BK. Wave tile
-    (BM / 2) x (BN / 4); a stage has BK / 32 MFMA substeps, the first half run in C0 and the
-    second half in C1."""
+    BM in {128, 256}, BN in {128, 192, 256}, BK in {64, 128}; M a multiple of BM, K of 2 * BK,
+    N of 8 (a partial last column of tiles reads zeros past N and masks its stores). Wave
+    tile (BM / 2) x (BN / 4); a stage has BK / 32 MFMA substeps, the first half run in C0 and
+    the second half in C1. ``group_m``: tile order (``tile_order``; None = launch order)."""
     WTM, WTN = BM // 2, BN // 4  # wave tile
     TM, TN = WTM // 16, WTN // 16  # MFMA tiles per wave
     S = BK // 32  # MFMA k-substeps per stage
@@ -57,8 +77,9 @@ def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=Fa
     NDMA = DMA_A + DMA_B
     CPO = WTN // 8  # 16-byte chunks per row of the epilogue tile
     KT = K // BK
-    assert BM in (128, 256) and BN in (128, 256) and BK in (64, 128)
-    assert M % BM == 0 and N % BN == 0 and KT % 2 == 0
+    GN = -(-N // BN)  # tile columns; the last one may be partial
+    assert BM in (128, 256) and BN in (128, 192, 256) and BK in (64, 128)
+    assert M % BM == 0 and N % 8 == 0 and KT % 2 == 0
     assert 2 * (BM + BN) * BK * 2 <= 160 * 1024, "two stages must fit in 160 KB of LDS"
 
     @txl.kernel()
@@ -68,13 +89,15 @@ def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=Fa
         C: txl.Tensor((M * N // 2,), "int32"),
     ):
         txl.device_entry(
-            launch=txl.rocm.LaunchConfig(grid=(N // BN, M // BM), block=NT),
+            launch=txl.rocm.LaunchConfig(grid=(GN, M // BM), block=NT),
             # accumulators in AGPRs: TM * TN * 4 of them (128 for a 256x256 tile)
             kernel_attrs=txl.rocm.KernelAttributes(
                 agpr_accumulators=True, agpr_alloc=max(TM * TN * 4, 32)
             ),
         )
-        bn, bm = txl.cta_id()
+        bn, bm = tile_order(*txl.cta_id(), GN, M // BM, group_m)
+        # rows of Bt this tile may read: loads past them return zero
+        rows_b = BN if N % BN == 0 else txl.min(BN, N - bn * BN)
         w = txl.wave_id()
         lane = txl.lane_id()
         pp = txl.rocm.PingPong(w, num_waves=NW, prio=prio)
@@ -98,7 +121,7 @@ def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=Fa
             As, Bs = slots[stage % 2]
             for src, dst, row0, rows, n in (
                 (A, As, bm * BM, BM, DMA_A),
-                (Bt, Bs, bn * BN, BN, DMA_B),
+                (Bt, Bs, bn * BN, rows_b, DMA_B),
             ):
                 for i in range(n):
                     row = (i * NW + w) * RPI + lane // CPR
@@ -173,15 +196,20 @@ def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=Fa
             stage(KT - 2, group)
             stage(KT - 1, group, last=True)
 
+        def swz(row, c):
+            """Physical chunk of logical chunk ``c`` in epilogue row ``row``: XOR by row % CPO
+            for a power-of-two CPO, else rotated by row."""
+            return c ^ (row % CPO) if CPO & (CPO - 1) == 0 else (c + row) % CPO
+
         def epilogue(buf, off, group, wq):
             """Wave ``wq`` of ``group``: its bf16 tile through LDS at ``buf[off:]`` (rows of
-            CPO 16-byte chunks, chunk index XOR-swizzled by row % CPO), then 16 B per lane."""
+            CPO 16-byte chunks, swizzled by ``swz``), then 16 B per lane (masked past N)."""
             for ti in range(TM):
                 for tj in range(TN):
                     for j in range(2):
                         # lane: row ti*16 + l%16, bf16 cols tj*16 + (l//16)*4 + 2j .. +2
                         row = ti * 16 + lane % 16
-                        c = (tj * 2 + (lane // 16) // 2) ^ (lane % CPO)
+                        c = swz(row, tj * 2 + (lane // 16) // 2)
                         a = (ti * TN + tj) * 4 + 2 * j
                         txl.amdgcn.store(
                             buf.ptr_to(
@@ -191,21 +219,22 @@ def make_bf16_gemm_pingpong(M, N, K, BM=256, BN=256, BK=64, prio=1, per_group=Fa
                         )
             for it in range(WTM * WTN // 8 // 64):
                 r = it * 64 + lane  # 16-byte chunk r: row r // CPO, chunk r % CPO
-                txl.amdgcn.store(
-                    C.ptr_to(
-                        [
-                            (bm * BM + group * WTM + r // CPO) * (N // 2)
-                            + (bn * BN + wq * WTN) // 2
-                            + (r % CPO) * 4
-                        ]
-                    ),
-                    txl.amdgcn.load(
-                        buf.ptr_to(
-                            [off + ((r // CPO) * CPO + ((r % CPO) ^ ((r // CPO) % CPO))) * 8]
+                col = bn * BN + wq * WTN + (r % CPO) * 8
+
+                def store(r=r, col=col):
+                    txl.amdgcn.store(
+                        C.ptr_to([(bm * BM + group * WTM + r // CPO) * (N // 2) + col // 2]),
+                        txl.amdgcn.load(
+                            buf.ptr_to([off + ((r // CPO) * CPO + swz(r // CPO, r % CPO)) * 8]),
+                            "int32x4",
                         ),
-                        "int32x4",
-                    ),
-                )
+                    )
+
+                if N % BN:
+                    with txl.if_(col < N), txl.then_():
+                        store()
+                else:
+                    store()
 
         # epilogue regions: each wave's tile in one of the four stage buffers
         regions = []

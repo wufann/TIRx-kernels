@@ -28,12 +28,13 @@ import torch
 import tvm_tirx
 
 from .bf16_gemm import BASE, VARIANTS, make_gemm_v1, target_for
-from .common import bench
+from .common import bench, bench_cold
 
 NUM_CU = 256  # MI350X / MI355X
 PINGPONG = "pp256x256k64"
 CANDIDATES = [
     PINGPONG,
+    "pp256x192k64",
     "pp128x256k64",
     "pp256x128k64",
     "pp128x128k64",
@@ -59,26 +60,36 @@ SHAPES = [
 _PP = re.compile(r"pp(\d+)x(\d+)k(\d+)$")
 
 
-def heuristic(M, N, K):
-    """The 8-wave ping-pong kernel on the largest tile that still fills the GPU: 256x256 once
-    those tiles cover the 256 CUs, else 128x256, else 128x128 (BK=64 throughout). M and N
-    must be multiples of 128, K of 128.
+# Throughput of a ping-pong tile relative to 256x256 when every CU is busy (8192^3, warm)
+PP_EFFICIENCY = {PINGPONG: 1.0, "pp256x192k64": 0.88, "pp128x256k64": 0.87, "pp128x128k64": 0.78}
 
-    Measured on MI355X (``--tune`` over 20 shapes, warm): a ping-pong tile is the best
-    candidate on every shape and the rule picks it on all 20. Against the 4-wave / TVMScript
-    variants: 256x256 is 4-18% faster than ``w4e_prio_bf16_agpr``; 128x256 is 5-28% faster
-    than the best ``t128_*`` (8192x1024x2048: 796 -> 1035 TFLOPS); 128x128 is 5-15% faster.
-    256x128 and BK=128 tiles were never best."""
-    if (M // 256) * (N // 256) >= NUM_CU:
-        prefs = [PINGPONG, "pp128x256k64", "pp128x128k64"]
-    elif (M // 128) * (N // 256) >= NUM_CU:
-        prefs = ["pp128x256k64", "pp128x128k64"]
-    else:
-        prefs = ["pp128x128k64"]
-    for v in prefs:
-        if applicable(v, M, N, K):
-            return v
-    raise ValueError(f"no kernel for {M}x{N}x{K}: M, N must be multiples of 128, K of 128")
+
+def heuristic(M, N, K):
+    """The ping-pong tile with the lowest modelled time: waves of tiles over the 256 CUs
+    (``ceil(tiles / 256)``) x tile area / the tile's full-GPU efficiency (``PP_EFFICIENCY``).
+    Going from the largest tile down, a smaller tile replaces the current pick only if it is
+    modelled at least 10% faster (a partly filled wave of big tiles runs faster than the
+    full-GPU efficiency says). In effect: 256x256 when its tiles fill the CUs, 256x192 when
+    the last wave of 256x256 tiles would be mostly empty (2048x11008x4096: 344 tiles of
+    256x256 = 1.34 waves vs 464 of 256x192 = 1.81), else 128x256, else 128x128. M must be a
+    multiple of 128, N of 8, K of 128.
+
+    Measured on MI355X (``--tune`` over 25 shapes, warm and cold): the rule picks the best
+    candidate on all 25 in both modes; see the dispatch section of the ROCm wiki kernels.md."""
+
+    def cost(v):
+        BM, BN, _ = _tile(v)
+        tiles = (M // BM) * -(-N // BN)
+        return -(-tiles // NUM_CU) * BM * BN / PP_EFFICIENCY[v]
+
+    fits = [v for v in PP_EFFICIENCY if applicable(v, M, N, K)]  # largest tile first
+    if not fits:
+        raise ValueError(f"no kernel for {M}x{N}x{K}: M must be a multiple of 128, K of 128")
+    pick = fits[0]
+    for v in fits[1:]:
+        if cost(v) < 0.9 * cost(pick):
+            pick = v
+    return pick
 
 
 def mxfp4_heuristic(M, N, K):
@@ -122,6 +133,8 @@ def applicable(variant, M, N, K, kind="bf16"):
         t = 256 if variant in ("w4", "pp256") else 128
         return M % t == 0 and N % t == 0 and K % 512 == 0
     BM, BN, BK = _tile(variant)
+    if _PP.match(variant):  # a partial last column of tiles is masked
+        return M % BM == 0 and N % 8 == 0 and K % (2 * BK) == 0
     return M % BM == 0 and N % BN == 0 and (K // BK) % 2 == 0
 
 
@@ -149,7 +162,7 @@ def _mxfp4_problem(M, N, K):
     return [*args, c.view(torch.int32).flatten()], c, (da.cuda() @ db.cuda().T).float(), None
 
 
-def tune(shapes, repeat, out, kind="bf16"):
+def tune(shapes, repeat, out, kind="bf16", cold=False):
     candidates, rule = (
         (MXFP4_CANDIDATES, mxfp4_heuristic) if kind == "mxfp4" else (CANDIDATES, heuristic)
     )
@@ -157,7 +170,12 @@ def tune(shapes, repeat, out, kind="bf16"):
     for shape in shapes:
         M, N, K = map(int, shape.split(","))
         args, c, ref, torch_fn = (_mxfp4_problem if kind == "mxfp4" else _bf16_problem)(M, N, K)
-        t_ms = min(bench(torch_fn) for _ in range(repeat)) if torch_fn else None
+        timer = (
+            (lambda fn: bench_cold(fn))
+            if cold
+            else (lambda fn: min(bench(fn) for _ in range(repeat)))
+        )
+        t_ms = timer(torch_fn) if torch_fn else None
         res = {}
         for v in candidates:
             if not applicable(v, M, N, K, kind):
@@ -167,7 +185,7 @@ def tune(shapes, repeat, out, kind="bf16"):
             f(*args)
             err = ((c.float() - ref).abs().max() / ref.abs().max()).item()
             assert err < 1e-2, (shape, v, err)
-            res[v] = min(bench(lambda: f(*args)) for _ in range(repeat))
+            res[v] = timer(lambda: f(*args))
         best, pick = min(res, key=res.get), rule(M, N, K)
         flops = 2 * M * N * K
         table[shape] = {
@@ -197,12 +215,13 @@ def main():
     p.add_argument("--kind", choices=("bf16", "mxfp4"), default="bf16")
     p.add_argument("--shapes", nargs="*", default=SHAPES)
     p.add_argument("--repeat", type=int, default=3)
+    p.add_argument("--cold", action="store_true", help="time each call after a cache flush")
     p.add_argument("--out", default=None, help="JSON table (default artifacts/rocm_<kind>_gemm/)")
     args = p.parse_args()
     if args.tune:
         out = args.out or f"artifacts/rocm_{args.kind}_gemm/dispatch_table.json"
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        tune(args.shapes, args.repeat, out, args.kind)
+        tune(args.shapes, args.repeat, out, args.kind, args.cold)
 
 
 if __name__ == "__main__":
