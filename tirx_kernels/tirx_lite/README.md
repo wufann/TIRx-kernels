@@ -310,4 +310,5 @@ asm = rotate.source()  # gfx950 assembly
   time).
 
 The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
-``txl_mxfp4_gemm.py``.
+``txl_mxfp4_gemm.py``; ``txl_bf16_gemm_pingpong.py`` is the BF16 GEMM on the 8-wave
+``PingPong`` schedule.

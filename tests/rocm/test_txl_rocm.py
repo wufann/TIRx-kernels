@@ -97,6 +97,23 @@ def test_txl_bf16_gemm():
 
 
 @requires_gfx950
+@pytest.mark.parametrize("K", [128, 512])
+def test_txl_bf16_gemm_pingpong(K):
+    from tirx_kernels.rocm.txl_bf16_gemm_pingpong import make_bf16_gemm_pingpong
+
+    M, N = 512, 256
+    torch.manual_seed(0)
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    bt = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+    c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    f = make_bf16_gemm_pingpong(M, N, K).compile()
+    f(a.view(torch.int16).flatten(), bt.view(torch.int16).flatten(), c.view(torch.int32).flatten())
+    torch.cuda.synchronize()
+    ref = (a @ bt.T).float()
+    assert ((c.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
+
+
+@requires_gfx950
 def test_txl_mxfp4_gemm():
     from tirx_kernels.rocm.mxfp4_gemm import random_mxfp4, shuffle_scales
     from tirx_kernels.rocm.txl_mxfp4_gemm import make_mxfp4_gemm
