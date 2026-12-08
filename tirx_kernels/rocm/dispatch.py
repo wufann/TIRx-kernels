@@ -3,6 +3,9 @@
 
 """Shape -> kernel-variant dispatch for the BF16 GEMM (library-level view).
 
+Candidates are ``bf16_gemm.py`` (TVMScript) variants and ``PINGPONG``, the 8-wave ping-pong
+TIRx-lite kernel (``txl_bf16_gemm_pingpong.py``); ``compile_variant`` builds either.
+
 Single-shape tuning (CAKE's term) picks the best variant per shape by measurement; the
 library view also needs a rule for shapes it has not seen. Both are recorded here:
 ``tune`` sweeps the candidates on a shape list and writes a JSON table; ``heuristic``
@@ -19,10 +22,12 @@ import torch
 
 import tvm_tirx
 
-from .bf16_gemm import VARIANTS, make_gemm_v1, target_for
+from .bf16_gemm import BASE, VARIANTS, make_gemm_v1, target_for
 from .common import bench
 
+PINGPONG = "txl_pingpong"
 CANDIDATES = [
+    PINGPONG,
     "w4e_prio_bf16_agpr",
     "w8e_prio_bf16",
     "t128_w4_bk64",
@@ -44,16 +49,37 @@ SHAPES = [
 
 
 def heuristic(M, N, K):
-    """256x256 tiles (aiter's 4 waves x 128x128, accumulators in AGPRs) once they fill the
-    GPU, else 128x128 (BK=128 while the 128x128 tiles still fit in one wave of CUs)."""
+    """256x256 tiles on the 8-wave ping-pong schedule once they fill the GPU, else 128x128
+    (8 waves with BK=128 while the 128x128 tiles fit in one wave of CUs, else 4 waves with
+    BK=64).
+
+    Measured on MI355X (``--tune`` over 17 shapes, warm): the ping-pong kernel is the best
+    candidate on every shape with at least 256 tiles of 256x256 (5-14% over the 4-wave
+    ``w4e_prio_bf16_agpr``), and the rule picks the best (or a tie within 1%) on all 17."""
     if (M // 256) * (N // 256) >= NUM_CU:
-        return "w4e_prio_bf16_agpr"
+        return PINGPONG
     tiles128 = (M // 128) * (N // 128)
-    return "t128_w8_bk128" if tiles128 <= NUM_CU else "t128_w8_bk64"
+    return "t128_w8_bk128" if tiles128 <= NUM_CU else "t128_w4_bk64"
+
+
+def compile_variant(variant, M, N, K):
+    """The compiled kernel ``f(A, Bt, C)`` of a candidate (int16 / int16 / int32 views)."""
+    if variant == PINGPONG:
+        from .txl_bf16_gemm_pingpong import make_bf16_gemm_pingpong
+
+        return make_bf16_gemm_pingpong(M, N, K).compile()
+    return tvm_tirx.compile(make_gemm_v1(M, N, K, variant), target=target_for(variant))
+
+
+def applicable(variant, M, N, K):
+    cfg = {**BASE, **VARIANTS.get(variant, {})}
+    if variant == PINGPONG:
+        cfg = {"BM": 256, "BN": 256, "BK": 64}
+    return M % cfg["BM"] == 0 and N % cfg["BN"] == 0 and (K // cfg["BK"]) % 2 == 0
 
 
 def run_variant(variant, M, N, K, a, bt, repeat):
-    f = tvm_tirx.compile(make_gemm_v1(M, N, K, variant), target=target_for(variant))
+    f = compile_variant(variant, M, N, K)
     c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
     ai, bi, cf = (
         a.view(torch.int16).flatten(),
@@ -74,7 +100,7 @@ def tune(shapes, repeat, out):
         t_ms = min(bench(lambda: a @ bt.T) for _ in range(repeat))
         res = {}
         for v in CANDIDATES:
-            if K // VARIANTS[v].get("BK", 64) % 2:
+            if not applicable(v, M, N, K):
                 continue
             c, ms = run_variant(v, M, N, K, a, bt, repeat)
             err = ((c.float() - ref.float()).abs().max() / ref.float().abs().max()).item()

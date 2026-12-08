@@ -133,6 +133,27 @@ def test_txl_mxfp4_gemm():
     assert ((c.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
 
 
+@requires_gfx950
+@pytest.mark.parametrize("K", [512, 2048])
+def test_txl_mxfp4_gemm_pingpong(K):
+    from tirx_kernels.rocm.mxfp4_gemm import random_mxfp4, shuffle_scales
+    from tirx_kernels.rocm.txl_mxfp4_gemm_pingpong import make_mxfp4_gemm_pingpong
+
+    M, N = 512, 256
+    gen = torch.Generator().manual_seed(0)
+    pa, sa, da = random_mxfp4(M, K, gen)
+    pb, sb, db = random_mxfp4(N, K, gen)
+    ins = [
+        x.cuda().view(torch.int32).flatten()
+        for x in (pa, pb, shuffle_scales(sa), shuffle_scales(sb))
+    ]
+    c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    make_mxfp4_gemm_pingpong(M, N, K).compile()(*ins, c.view(torch.int32).flatten())
+    torch.cuda.synchronize()
+    ref = (da.cuda() @ db.cuda().T).float()
+    assert ((c.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
+
+
 KT_RING = 6
 
 

@@ -16,9 +16,13 @@ wave groups one phase apart instead of interleaving everything inside one wave:
   phases run at ``s_setprio 1``; every phase ends with ``s_barrier`` (``PingPong``), so while
   one group runs a compute phase the other runs a memory phase on the same SIMD.
 - Slot k % 2 is free once group 1's R0 of stage k has passed its barrier: that is the R1
-  phase of either group. Stage k + 1 is ready after group 1's R1 (it waits there, after
-  issuing stage k + 2: ``vmcnt(DMAs per stage)``) and group 0's C1 (same wait); both precede
-  the barrier before group 0's next R0.
+  phase of either group. Every wave waits for stage k + 1 at the end of its R1, behind its
+  DMAs of stage k + 2 (``vmcnt(DMAs per stage)``); for both groups that precedes the barrier
+  before group 0's next R0.
+- ``per_group=False`` (default): one copy of the program for both groups, the group index a
+  runtime value (``PingPong.run(..., per_group=False)``). ``per_group=True`` traces a copy per
+  group and moves group 0's wait to the end of C1 (one more phase of DMA latency); it is as
+  fast, but register allocation over two copies of the loop spills a few registers.
 
 Usage: python -m tirx_kernels.rocm.txl_bf16_gemm_pingpong [--shapes M,N,K ...] [--repeat N]
 """
@@ -45,7 +49,7 @@ DMA_A = DMA_B = SE * 2 // 16 // NT  # 16-byte DMAs per lane per stage
 NDMA = DMA_A + DMA_B
 
 
-def make_bf16_gemm_pingpong(M, N, K, prio=1):
+def make_bf16_gemm_pingpong(M, N, K, prio=1, per_group=False):
     """The traced ``txl.Kernel`` for one (M, N, K); M, N multiples of 256, K of 128."""
     KT = K // BK
     assert M % BM == 0 and N % BN == 0 and KT % 2 == 0
@@ -143,10 +147,12 @@ def make_bf16_gemm_pingpong(M, N, K, prio=1):
             ready = NDMA if kt_next is not None else 0
             with pp.compute():
                 mfmas(0)
-            with pp.memory(vmcnt=ready if group == 1 else None):
+            # per_group=False: one copy of the program for both groups, so both wait in R1
+            g0 = per_group and group == 0
+            with pp.memory(vmcnt=None if g0 else ready):
                 if kt_next is not None:
                     dma(k + 2, kt_next)
-            with pp.compute(vmcnt=ready if group == 0 else None):
+            with pp.compute(vmcnt=ready if g0 else None):
                 mfmas(1)
 
         def program(group):
@@ -192,7 +198,7 @@ def make_bf16_gemm_pingpong(M, N, K, prio=1):
         dma(1, 1)
         txl.amdgcn.s_waitcnt(vmcnt=NDMA)  # stage 0 is in LDS, stage 1 may be in flight
         txl.amdgcn.s_barrier()
-        pp.run(program)
+        pp.run(program, per_group=per_group)
         # every wave is past its last LDS read and no DMA is in flight
         txl.amdgcn.s_waitcnt(vmcnt=0)
         txl.amdgcn.s_barrier()

@@ -307,8 +307,9 @@ asm = rotate.source()  # gfx950 assembly
   ``with pp.compute():`` phases each end in ``s_barrier`` (compute phases under ``s_setprio``);
   group 1 starts with one extra barrier and group 0 ends with one, so one group's memory phase
   overlaps the other's MFMAs. The groups must emit the same phase sequence (checked at trace
-  time).
+  time). ``pp.run(program, per_group=False)`` traces one copy of ``program`` for both groups
+  with ``group`` a runtime value.
 
 The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
-``txl_mxfp4_gemm.py``; ``txl_bf16_gemm_pingpong.py`` is the BF16 GEMM on the 8-wave
-``PingPong`` schedule.
+``txl_mxfp4_gemm.py``; ``txl_bf16_gemm_pingpong.py`` and ``txl_mxfp4_gemm_pingpong.py`` are
+the same GEMMs on the 8-wave ``PingPong`` schedule (faster).
