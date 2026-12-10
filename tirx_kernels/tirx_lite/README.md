@@ -312,4 +312,6 @@ asm = rotate.source()  # gfx950 assembly
 
 The canonical ROCm kernels are ``tirx_kernels/rocm/txl_bf16_gemm.py`` and
 ``txl_mxfp4_gemm.py``; ``txl_bf16_gemm_pingpong.py`` and ``txl_mxfp4_gemm_pingpong.py`` are
-the same GEMMs on the 8-wave ``PingPong`` schedule (faster).
+the same GEMMs on the 8-wave ``PingPong`` schedule (faster); ``txl_bf16_gemm_rowsplit.py``
+refills its LDS ring by regions (``LdsRing(..., regions=...)``) for 1.5 stages of DMA
+lookahead, the fastest BF16 kernel on full grids.

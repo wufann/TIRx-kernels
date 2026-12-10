@@ -143,6 +143,23 @@ def test_txl_mxfp4_gemm():
 
 
 @requires_gfx950
+@pytest.mark.parametrize("K", [256, 1024])
+def test_txl_bf16_gemm_rowsplit(K):
+    from tirx_kernels.rocm.txl_bf16_gemm_rowsplit import make_bf16_gemm_rowsplit
+
+    M, N = 512, 256
+    torch.manual_seed(0)
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    bt = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+    c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    f = make_bf16_gemm_rowsplit(M, N, K).compile()
+    f(a.view(torch.int16).flatten(), bt.view(torch.int16).flatten(), c.view(torch.int32).flatten())
+    torch.cuda.synchronize()
+    ref = (a @ bt.T).float()
+    assert ((c.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
+
+
+@requires_gfx950
 @pytest.mark.parametrize(("tile", "K"), [(256, 512), (256, 2048), (128, 2048)])
 def test_txl_mxfp4_gemm_pingpong(tile, K):
     from tirx_kernels.rocm.mxfp4_gemm import random_mxfp4, shuffle_scales
@@ -604,13 +621,14 @@ def test_pingpong():
 def test_dispatch_rules():
     from tirx_kernels.rocm.dispatch import heuristic, mxfp4_heuristic
 
-    assert heuristic(4096, 4096, 4096) == "pp256x256k64"
+    assert heuristic(4096, 4096, 4096) == "rs256x256k64"
     assert heuristic(8192, 1024, 2048) == "pp128x256k64"
     assert heuristic(2048, 2048, 2048) == "pp128x128k64"
     assert heuristic(1152, 1152, 1024) == "pp128x128k64"
     assert heuristic(2048, 11008, 4096) == "pp256x192k64"  # 1.34 waves of 256x256 tiles
-    assert heuristic(4096, 11008, 4096) == "pp256x256k64"
-    assert heuristic(3072, 4096, 4096) == "pp256x256k64"  # 0.75 wave beats 3 of 128x128
+    assert heuristic(4096, 11008, 4096) == "rs256x256k64"
+    assert heuristic(3072, 4096, 4096) == "rs256x256k64"  # 0.75 wave beats 3 of 128x128
+    assert heuristic(4096, 4096, 128) == "pp256x256k64"  # K too short for the rowsplit ring
     with pytest.raises(ValueError, match="multiple of 128"):
         heuristic(2048, 2048, 192)
     assert mxfp4_heuristic(4096, 4096, 4096) == "pp256"

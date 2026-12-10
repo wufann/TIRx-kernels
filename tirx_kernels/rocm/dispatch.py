@@ -3,8 +3,9 @@
 
 """Shape -> kernel-variant dispatch for the BF16 and MXFP4 GEMMs (library-level view).
 
-BF16 candidates are ``bf16_gemm.py`` (TVMScript) variants and the 8-wave ping-pong TIRx-lite
-kernel (``txl_bf16_gemm_pingpong.py``) on several tiles, named ``pp{BM}x{BN}k{BK}``. MXFP4
+BF16 candidates are ``bf16_gemm.py`` (TVMScript) variants, the 8-wave ping-pong TIRx-lite
+kernel (``txl_bf16_gemm_pingpong.py``) on several tiles, named ``pp{BM}x{BN}k{BK}``, and the
+4-wave region-refill kernel (``txl_bf16_gemm_rowsplit.py``, ``ROWSPLIT``). MXFP4
 candidates are the 4-wave ``txl_mxfp4_gemm.py`` (``w4``) and the ping-pong kernel
 (``txl_mxfp4_gemm_pingpong.py``) on 256x256 / 128x128 tiles (``pp256``, ``pp128``).
 ``compile_variant`` builds any of them.
@@ -32,7 +33,9 @@ from .common import bench, bench_cold
 
 NUM_CU = 256  # MI350X / MI355X
 PINGPONG = "pp256x256k64"
+ROWSPLIT = "rs256x256k64"
 CANDIDATES = [
+    ROWSPLIT,
     PINGPONG,
     "pp256x192k64",
     "pp128x256k64",
@@ -57,7 +60,7 @@ SHAPES = [
     "2048,2048,4096",
     "2048,2048,2048",
 ]
-_PP = re.compile(r"pp(\d+)x(\d+)k(\d+)$")
+_PP = re.compile(r"(?:pp|rs)(\d+)x(\d+)k(\d+)$")
 
 
 # Throughput of a ping-pong tile relative to 256x256 when every CU is busy (8192^3, warm)
@@ -71,8 +74,10 @@ def heuristic(M, N, K):
     modelled at least 10% faster (a partly filled wave of big tiles runs faster than the
     full-GPU efficiency says). In effect: 256x256 when its tiles fill the CUs, 256x192 when
     the last wave of 256x256 tiles would be mostly empty (2048x11008x4096: 344 tiles of
-    256x256 = 1.34 waves vs 464 of 256x192 = 1.81), else 128x256, else 128x128. M must be a
-    multiple of 128, N of 8, K of 128.
+    256x256 = 1.34 waves vs 464 of 256x192 = 1.81), else 128x256, else 128x128. A 256x256
+    pick runs on the 4-wave region-refill kernel (``ROWSPLIT``) when the shape allows (best or
+    within 1% of the best on 8 of 9 such shapes, warm and cold; 4% behind ping-pong on
+    8192x2048x4096). M must be a multiple of 128, N of 8, K of 128.
 
     Measured on MI355X (``--tune`` over 25 shapes, warm and cold): the rule picks the best
     candidate on all 25 in both modes; see the dispatch section of the ROCm wiki kernels.md."""
@@ -89,6 +94,8 @@ def heuristic(M, N, K):
     for v in fits[1:]:
         if cost(v) < 0.9 * cost(pick):
             pick = v
+    if pick == PINGPONG and applicable(ROWSPLIT, M, N, K):
+        return ROWSPLIT  # same tile, 1.5 stages of DMA lookahead
     return pick
 
 
@@ -121,6 +128,10 @@ def compile_variant(variant, M, N, K, kind="bf16"):
 
         t = int(variant[2:])
         return make_mxfp4_gemm_pingpong(M, N, K, t, t).compile()
+    if variant == ROWSPLIT:
+        from .txl_bf16_gemm_rowsplit import make_bf16_gemm_rowsplit
+
+        return make_bf16_gemm_rowsplit(M, N, K).compile()
     if _PP.match(variant):
         from .txl_bf16_gemm_pingpong import make_bf16_gemm_pingpong
 
@@ -133,6 +144,8 @@ def applicable(variant, M, N, K, kind="bf16"):
         t = 256 if variant in ("w4", "pp256") else 128
         return M % t == 0 and N % t == 0 and K % 512 == 0
     BM, BN, BK = _tile(variant)
+    if variant == ROWSPLIT:
+        return M % BM == 0 and N % BN == 0 and K % (2 * BK) == 0 and K >= 4 * BK
     if _PP.match(variant):  # a partial last column of tiles is masked
         return M % BM == 0 and N % 8 == 0 and K % (2 * BK) == 0
     return M % BM == 0 and N % BN == 0 and (K // BK) % 2 == 0
